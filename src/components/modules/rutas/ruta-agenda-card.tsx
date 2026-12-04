@@ -1,8 +1,13 @@
+"use client";
+
 import Link from "@/components/shared/enlace";
 import { BikeIcon, CalendarClockIcon, PackageIcon, TruckIcon, UserIcon } from "lucide-react";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { AvisosRuta, IndicadorAvisos } from "@/components/modules/rutas/avisos-ruta";
+import { BarraCapacidadKg } from "@/components/modules/rutas/barra-capacidad-kg";
 import { ProgramarRutaDialog } from "@/components/modules/rutas/programar-ruta-dialog";
+import { RutaDocumentosPdf } from "@/components/modules/rutas/ruta-documentos-pdf";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   ESTADO_RUTA_META,
   TIPO_VEHICULO_META,
@@ -27,6 +32,8 @@ export function RutaAgendaCard({
   puedeProgramar,
   compacta = false,
   mostrarFecha = false,
+  seleccionada = false,
+  onToggleSeleccion,
 }: {
   ruta: RutaAgenda;
   vehiculos: VehiculoOpcion[];
@@ -34,6 +41,8 @@ export function RutaAgendaCard({
   compacta?: boolean;
   /** Para las atrasadas, que no caen en el día que se está viendo. */
   mostrarFecha?: boolean;
+  seleccionada?: boolean;
+  onToggleSeleccion?: (rutaId: string) => void;
 }) {
   const vehiculo = vehiculos.find((v) => v.id === ruta.vehiculoId);
   // Morocho: un pedido grande en dos motos.
@@ -42,30 +51,51 @@ export function RutaAgendaCard({
   // Las motos salen en el día, sin hora fija a la vista (pedido del
   // cliente): solo el día, y únicamente cuando hace falta (atrasadas).
   const esMoto = vehiculo?.tipo === "MOTO";
+  const capacidadEfectiva =
+    ruta.capacidadKg ?? (vehiculo ? vehiculo.capacidadKg + (apoyo?.capacidadKg ?? 0) : null);
 
   return (
     <div
       className={cn(
-        "space-y-2 rounded-lg border bg-card p-3 text-sm",
-        ruta.avisos.length > 0 ? "border-[color-mix(in_oklab,var(--warning)_45%,transparent)]" : "border-border"
+        "space-y-2 rounded-lg border bg-card p-3 text-sm transition-colors",
+        seleccionada
+          ? "border-primary ring-1 ring-primary/30"
+          : ruta.avisos.length > 0
+            ? "border-[color-mix(in_oklab,var(--warning)_45%,transparent)]"
+            : "border-border"
       )}
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          {esMoto ? (
-            <p className="flex items-center gap-1.5 font-semibold tabular-nums">
-              <BikeIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-              {mostrarFecha ? `Moto · ${formatDate(ruta.salidaProgramada)}` : "Moto · en el día"}
-            </p>
-          ) : (
-            <p className="flex items-center gap-1.5 font-semibold tabular-nums">
-              <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-              {mostrarFecha ? formatDateTime(ruta.salidaProgramada) : formatHora(ruta.salidaProgramada)}
-            </p>
+        <div className="flex min-w-0 items-start gap-2">
+          {onToggleSeleccion && (
+            <Checkbox
+              checked={seleccionada}
+              onCheckedChange={() => onToggleSeleccion(ruta.id)}
+              aria-label={`Seleccionar ruta ${ruta.numero} para picking`}
+              className="mt-0.5"
+            />
           )}
-          <Link href={`/rutas/${ruta.id}`} className="text-primary hover:underline">
-            {ruta.numero}
-          </Link>
+          <div className="min-w-0">
+            {esMoto ? (
+              <p className="flex items-center gap-1.5 font-semibold tabular-nums">
+                <BikeIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                {mostrarFecha ? `Moto · ${formatDate(ruta.salidaProgramada)}` : "Moto · en el día"}
+              </p>
+            ) : (
+              <p className="flex items-center gap-1.5 font-semibold tabular-nums">
+                <CalendarClockIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                {mostrarFecha ? formatDateTime(ruta.salidaProgramada) : formatHora(ruta.salidaProgramada)}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Link href={`/rutas/${ruta.id}`} className="text-primary hover:underline">
+                {ruta.numero}
+              </Link>
+              {ruta.empresas && ruta.empresas.length > 0 && (
+                <span className="text-[11px] text-muted-foreground">· {ruta.empresas.join(" / ")}</span>
+              )}
+            </div>
+          </div>
         </div>
         <span className="flex flex-wrap items-center gap-1.5">
           <IndicadorAvisos avisos={ruta.avisos} />
@@ -102,7 +132,16 @@ export function RutaAgendaCard({
         <p className="flex items-center gap-1.5">
           <PackageIcon className="size-3.5 shrink-0" aria-hidden />
           {ruta.pedidos.length} pedido(s) · {formatKg(ruta.pesoKg)}
+          {ruta.origenNombre && !compacta && ` · ${ruta.origenNombre}`}
         </p>
+        {capacidadEfectiva != null && (
+          <BarraCapacidadKg
+            pesoKg={ruta.pesoKg}
+            capacidadKg={capacidadEfectiva}
+            compacta
+            className="pt-1"
+          />
+        )}
       </div>
 
       {compacta && <StatusBadge {...ESTADO_RUTA_META[ruta.estado]} />}
@@ -121,16 +160,24 @@ export function RutaAgendaCard({
 
       {!compacta && <AvisosRuta avisos={ruta.avisos} />}
 
-      {programable && (
-        <ProgramarRutaDialog
-          ruta={ruta}
-          vehiculos={vehiculos}
-          libres={ruta.vehiculosLibres}
-          pesoKg={ruta.pesoKg}
-          clientes={new Set(ruta.pedidos.map((p) => p.codigoCliente)).size}
-          boton={{ texto: vehiculo ? "Reprogramar" : "Asignar vehículo", destacado: !vehiculo, anchoCompleto: true }}
+      <div className="space-y-2 border-t pt-2">
+        <RutaDocumentosPdf
+          rutaId={ruta.id}
+          rutaNumero={ruta.numero}
+          tieneDespachos={ruta.pedidos.length > 0}
+          compacto={compacta}
         />
-      )}
+        {programable && (
+          <ProgramarRutaDialog
+            ruta={ruta}
+            vehiculos={vehiculos}
+            libres={ruta.vehiculosLibres}
+            pesoKg={ruta.pesoKg}
+            clientes={new Set(ruta.pedidos.map((p) => p.codigoCliente)).size}
+            boton={{ texto: vehiculo ? "Reprogramar" : "Asignar vehículo", destacado: !vehiculo, anchoCompleto: true }}
+          />
+        )}
+      </div>
     </div>
   );
 }

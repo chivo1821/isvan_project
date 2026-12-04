@@ -96,6 +96,7 @@ def test_primaria_dolarapi_exitosa_guarda_dolarapi(db, monkeypatch):
 
 
 def test_respaldo_bcv_html_cuando_dolarapi_falla(db, monkeypatch):
+    monkeypatch.setattr(tasa_bcv, "hoy_caracas", lambda: date(2026, 11, 24))
     html_bcv = """
     <html>
       <body>
@@ -138,6 +139,7 @@ def test_respaldo_bcv_html_cuando_dolarapi_falla(db, monkeypatch):
 
 
 def test_respaldo_bcv_html_fechasvalor_y_dolarapi_vacio(db, monkeypatch):
+    monkeypatch.setattr(tasa_bcv, "hoy_caracas", lambda: date(2026, 11, 24))
     html_bcv = """
     <html>
       <body>
@@ -172,6 +174,7 @@ def test_respaldo_bcv_html_fechasvalor_y_dolarapi_vacio(db, monkeypatch):
 
 
 def test_respaldo_json_env_cuando_dolarapi_falla(db, monkeypatch):
+    monkeypatch.setattr(tasa_bcv, "hoy_caracas", lambda: date(2026, 11, 24))
     url_json = "https://respaldo.ejemplo.test/bcv.json"
     monkeypatch.setenv("TASA_BCV_URL_RESPALDO", url_json)
 
@@ -201,6 +204,7 @@ def test_respaldo_json_env_cuando_dolarapi_falla(db, monkeypatch):
 
 
 def test_regla_de_oro_no_pisa_manual_pero_actualiza_automaticas(db, usuario, monkeypatch):
+    monkeypatch.setattr(tasa_bcv, "hoy_caracas", lambda: date(2026, 11, 24))
     usr = usuario("COBRANZAS")
     fecha_manual = date(2026, 11, 18)
     fecha_dolarapi = date(2026, 11, 19)

@@ -13,6 +13,7 @@ import {
 import { INICIO_POR_ROL, MODULOS_POR_ROL, enModulo } from "@/lib/constants";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Separator } from "@/components/ui/separator";
+import { IndicadorDevoluciones } from "@/components/layout/indicador-devoluciones";
 import { IndicadorTasaBcv } from "@/components/layout/indicador-tasa-bcv";
 import { UserNav } from "@/components/layout/user-nav";
 import type { Usuario } from "@/lib/mock-data";
@@ -115,6 +116,9 @@ export function Topbar({
         </Breadcrumb>
       </div>
       <div className="flex items-center gap-2">
+        {(user.rol === "ADMIN" || user.rol === "DESPACHOS" || user.rol === "APROBADOR") && (
+          <IndicadorDevoluciones />
+        )}
         {user.rol !== "REPARTIDOR" && <IndicadorTasaBcv />}
         <UserNav user={user} />
       </div>

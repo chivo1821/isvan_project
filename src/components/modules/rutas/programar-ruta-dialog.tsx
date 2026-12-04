@@ -22,6 +22,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { TIPO_VEHICULO_META, formatDate, formatDateTime } from "@/lib/constants";
 import type { Ruta } from "@/lib/mock-data/types";
 import { partesCaracas, salidaIso, type VehiculoOpcion } from "@/lib/planificacion";
+import { BarraCapacidadKg } from "@/components/modules/rutas/barra-capacidad-kg";
 
 // Radix Select no admite "" como valor de una opción.
 const SIN_VEHICULO = "__sin_vehiculo";
@@ -29,16 +30,27 @@ const SIN_VEHICULO = "__sin_vehiculo";
 function detalleVehiculo(
   v: VehiculoOpcion,
   { libre, pesoKg }: { libre: boolean | null; pesoKg?: number }
-): { texto: string; problema: boolean } {
+): { texto: string; problema: boolean; superaCapacidad: boolean } {
   if (v.estado !== "FUNCIONAL") {
-    return { texto: v.estado === "EN_MANTENIMIENTO" ? "en mantenimiento" : "fuera de servicio", problema: true };
+    return {
+      texto: v.estado === "EN_MANTENIMIENTO" ? "en mantenimiento" : "fuera de servicio",
+      problema: true,
+      superaCapacidad: false,
+    };
   }
-  if (pesoKg != null && v.capacidadKg < pesoKg) return { texto: "capacidad insuficiente", problema: true };
+  if (pesoKg != null && v.capacidadKg + 1e-6 < pesoKg) {
+    const exceso = Math.round((pesoKg - v.capacidadKg) * 10) / 10;
+    return {
+      texto: `supera capacidad (+${exceso.toLocaleString("es-VE")} kg)`,
+      problema: true,
+      superaCapacidad: true,
+    };
+  }
   // Las motos salen en el día, sin hora a la vista (pedido del cliente).
   const cuando = v.tipo === "MOTO" ? "" : " a esa hora";
-  if (libre === false) return { texto: `ocupado${cuando}`, problema: true };
-  if (libre === true) return { texto: `libre${cuando}`, problema: false };
-  return { texto: "", problema: false };
+  if (libre === false) return { texto: `ocupado${cuando}`, problema: true, superaCapacidad: false };
+  if (libre === true) return { texto: `libre${cuando}`, problema: false, superaCapacidad: false };
+  return { texto: "", problema: false, superaCapacidad: false };
 }
 
 /** Reprogramar la salida de una ruta planificada y asignarle, cambiarle o
@@ -100,6 +112,11 @@ export function ProgramarRutaDialog({
     puedeMorocho && apoyoId !== SIN_VEHICULO && apoyoId !== vehiculoNuevo ? apoyoId : conservaApoyo;
   const apoyo = vehiculos.find((v) => v.id === apoyoNuevo);
   const vehiculoCambio = vehiculoNuevo !== ruta.vehiculoId || apoyoNuevo !== (ruta.vehiculoApoyoId ?? null);
+  const capacidadEfectiva = principal ? principal.capacidadKg + (apoyo?.capacidadKg ?? 0) : null;
+  const sobrepeso = pesoKg != null && capacidadEfectiva != null && pesoKg - capacidadEfectiva > 1e-6;
+  const motos = vehiculos.filter((v) => v.tipo === "MOTO");
+  const maxOtraMotoCapacidad = (idActual: string) =>
+    motos.reduce((max, m) => (m.id === idActual ? max : Math.max(max, m.capacidadKg)), 0);
   // Los libres se calcularon para el horario actual: con otro horario ya no
   // valen (la API avisa después si el elegido choca con otra ruta).
   const libresVigentes = !salidaCambio && libres ? new Set(libres) : null;
@@ -199,6 +216,23 @@ export function ProgramarRutaDialog({
             )}
           </div>
 
+          {pesoKg != null && (
+            <div className="rounded-lg border border-border bg-muted/30 p-3">
+              <BarraCapacidadKg
+                pesoKg={pesoKg}
+                capacidadKg={capacidadEfectiva}
+                etiquetaVehiculo={
+                  principal && apoyo ? `${principal.placa} + ${apoyo.placa}` : principal?.placa ?? null
+                }
+              />
+              {sobrepeso && puedeMorocho && !apoyo && (
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Agrega una segunda moto (Morocho) abajo o elige un vehículo con mayor capacidad.
+                </p>
+              )}
+            </div>
+          )}
+
           <div className="space-y-1.5">
             <Label htmlFor={`vehiculo-${ruta.id}`}>Vehículo</Label>
             <Select value={vehiculoId} onValueChange={setVehiculoId}>
@@ -208,13 +242,18 @@ export function ProgramarRutaDialog({
               <SelectContent>
                 <SelectItem value={SIN_VEHICULO}>Sin vehículo (se asigna después)</SelectItem>
                 {vehiculos.map((v) => {
-                  const { texto, problema } = detalleVehiculo(v, {
+                  const cabeEnMorocho =
+                    v.tipo === "MOTO" &&
+                    !variosClientes &&
+                    pesoKg != null &&
+                    v.capacidadKg + maxOtraMotoCapacidad(v.id) + 1e-6 >= pesoKg;
+                  const { texto, problema, superaCapacidad } = detalleVehiculo(v, {
                     libre: libresVigentes ? libresVigentes.has(v.id) : null,
-                    // En un Morocho el peso va entre las dos motos.
-                    pesoKg: apoyo ? undefined : pesoKg,
+                    pesoKg,
                   });
+                  const deshabilitado = superaCapacidad && !cabeEnMorocho && v.id !== vehiculoNuevo;
                   return (
-                    <SelectItem key={v.id} value={v.id}>
+                    <SelectItem key={v.id} value={v.id} disabled={deshabilitado}>
                       <span>
                         {v.placa}
                         {/* Quién lo maneja: al programar se elige también al repartidor. */}
@@ -225,7 +264,18 @@ export function ProgramarRutaDialog({
                         )}{" "}
                         — {TIPO_VEHICULO_META[v.tipo].label} · {v.capacidadKg.toLocaleString("es-VE")} kg
                         {texto && (
-                          <span className={problema ? "text-warning" : "text-muted-foreground"}> · {texto}</span>
+                          <span
+                            className={
+                              deshabilitado
+                                ? "text-destructive"
+                                : problema
+                                  ? "text-warning"
+                                  : "text-muted-foreground"
+                            }
+                          >
+                            {" "}
+                            · {superaCapacidad && cabeEnMorocho ? "requiere Morocho (2da moto)" : texto}
+                          </span>
                         )}
                       </span>
                     </SelectItem>
@@ -264,8 +314,10 @@ export function ProgramarRutaDialog({
                       const { texto, problema } = detalleVehiculo(v, {
                         libre: libresVigentes ? libresVigentes.has(v.id) : null,
                       });
+                      const capConjunta = (principal?.capacidadKg ?? 0) + v.capacidadKg;
+                      const noCabeConjunta = pesoKg != null && pesoKg - capConjunta > 1e-6;
                       return (
-                        <SelectItem key={v.id} value={v.id}>
+                        <SelectItem key={v.id} value={v.id} disabled={noCabeConjunta && v.id !== apoyoNuevo}>
                           <span>
                             {v.placa}
                             {v.conductor ? (
@@ -274,8 +326,12 @@ export function ProgramarRutaDialog({
                               <span className="text-muted-foreground"> · sin chofer</span>
                             )}{" "}
                             — {v.capacidadKg.toLocaleString("es-VE")} kg
-                            {texto && (
-                              <span className={problema ? "text-warning" : "text-muted-foreground"}> · {texto}</span>
+                            {noCabeConjunta ? (
+                              <span className="text-destructive"> · supera capacidad conjunta</span>
+                            ) : (
+                              texto && (
+                                <span className={problema ? "text-warning" : "text-muted-foreground"}> · {texto}</span>
+                              )
                             )}
                           </span>
                         </SelectItem>
@@ -311,7 +367,10 @@ export function ProgramarRutaDialog({
               Cancelar
             </Button>
           </DialogClose>
-          <Button onClick={guardar} disabled={guardando || !salida || (!salidaCambio && !vehiculoCambio)}>
+          <Button
+            onClick={guardar}
+            disabled={guardando || !salida || (!salidaCambio && !vehiculoCambio) || sobrepeso}
+          >
             {guardando ? "Guardando..." : "Guardar"}
           </Button>
         </DialogFooter>

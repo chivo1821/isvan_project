@@ -1,8 +1,10 @@
 import Link from "@/components/shared/enlace";
 import { BarChart3Icon, HistoryIcon } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ActivacionClientes } from "@/components/modules/indicadores/activacion-clientes";
 import { AlertasCalidad } from "@/components/modules/indicadores/alertas-calidad";
 import { BarraFiltros } from "@/components/modules/indicadores/barra-filtros";
@@ -11,6 +13,7 @@ import { CargarListaPreciosDialog } from "@/components/modules/indicadores/carga
 import { CargarVentasDialog } from "@/components/modules/indicadores/cargar-ventas-dialog";
 import { CuadroMetasLitros } from "@/components/modules/indicadores/cuadro-metas";
 import { DesgloseTabla } from "@/components/modules/indicadores/desglose-tabla";
+import { DevolucionesPanel } from "@/components/modules/indicadores/devoluciones-panel";
 import { KpiGrid, textoComparacion } from "@/components/modules/indicadores/kpi-grid";
 import { MapaVentas } from "@/components/modules/indicadores/mapa-ventas";
 import { MetasDialog } from "@/components/modules/indicadores/metas-dialog";
@@ -80,41 +83,64 @@ export default async function IndicadoresPage({ searchParams }: { searchParams: 
           </CardContent>
         </Card>
       ) : (
-        <>
-          {actual ? (
-            <div className="space-y-2">
-              <p className="text-xs text-muted-foreground">
-                Cambios {textoComparacion(tablero.resumen.comparacion)}.
-              </p>
-              <KpiGrid actual={actual} variacion={tablero.resumen.variacion} activacion={tablero.activacion} />
+        <Tabs defaultValue="tablero" className="space-y-6">
+          <TabsList>
+            <TabsTrigger value="tablero">Tablero general</TabsTrigger>
+            <TabsTrigger value="devoluciones" className="gap-1.5">
+              Devoluciones
+              {actual && actual.devolucionesPendientesClasificar > 0 && (
+                <Badge variant="secondary" className="h-5 px-1.5 text-[10px]">
+                  {actual.devolucionesPendientesClasificar}
+                </Badge>
+              )}
+            </TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="tablero" className="space-y-6">
+            {actual ? (
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">
+                  Cambios {textoComparacion(tablero.resumen.comparacion)}.
+                </p>
+                <KpiGrid actual={actual} variacion={tablero.resumen.variacion} activacion={tablero.activacion} />
+              </div>
+            ) : (
+              <Card>
+                <CardContent className="py-10 text-center text-sm text-muted-foreground">
+                  No hay ventas en este período con estos filtros.
+                </CardContent>
+              </Card>
+            )}
+
+            {cuadro && <CuadroMetasLitros cuadro={cuadro} />}
+
+            <GraficosVenta serie={tablero.serie} proyeccion={tablero.proyeccion} filtros={filtros} />
+            <DesgloseTabla desgloses={tablero.desgloses} total={actual?.ventaNeta ?? 0} />
+
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-5">
+              <div className="xl:col-span-3">
+                <MapaVentas mapa={tablero.mapa} />
+              </div>
+              <div className="xl:col-span-2">
+                <AlertasCalidad alertas={tablero.alertas} ventaNeta={actual?.ventaNeta ?? 0} />
+              </div>
             </div>
-          ) : (
-            <Card>
-              <CardContent className="py-10 text-center text-sm text-muted-foreground">
-                No hay ventas en este período con estos filtros.
-              </CardContent>
-            </Card>
-          )}
 
-          {cuadro && <CuadroMetasLitros cuadro={cuadro} />}
+            <BrechasClientes brechas={tablero.brechas} />
+            {/* key: al cambiar los filtros, las listas vuelven a la primera
+                pestaña y al primer tramo. */}
+            <ActivacionClientes key={queryApi(filtros)} activacion={tablero.activacion} />
+          </TabsContent>
 
-          <GraficosVenta serie={tablero.serie} proyeccion={tablero.proyeccion} filtros={filtros} />
-          <DesgloseTabla desgloses={tablero.desgloses} total={actual?.ventaNeta ?? 0} />
-
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-5">
-            <div className="xl:col-span-3">
-              <MapaVentas mapa={tablero.mapa} />
-            </div>
-            <div className="xl:col-span-2">
-              <AlertasCalidad alertas={tablero.alertas} ventaNeta={actual?.ventaNeta ?? 0} />
-            </div>
-          </div>
-
-          <BrechasClientes brechas={tablero.brechas} />
-          {/* key: al cambiar los filtros, las listas vuelven a la primera
-              pestaña y al primer tramo. */}
-          <ActivacionClientes key={queryApi(filtros)} activacion={tablero.activacion} />
-        </>
+          <TabsContent value="devoluciones">
+            <DevolucionesPanel
+              empresa={empresa}
+              desde={filtros.desde}
+              hasta={filtros.hasta}
+              actual={actual}
+            />
+          </TabsContent>
+        </Tabs>
       )}
     </div>
   );

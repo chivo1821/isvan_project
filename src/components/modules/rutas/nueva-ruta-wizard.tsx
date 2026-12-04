@@ -39,6 +39,7 @@ import {
 import type { Almacen, Cliente, Despacho, Ruta, Vehiculo } from "@/lib/mock-data";
 import { coincideBusqueda } from "@/lib/busqueda";
 import { salidaIso } from "@/lib/planificacion";
+import { BarraCapacidadKg } from "./barra-capacidad-kg";
 import { MapaPrevioRuta } from "./mapa-previo-ruta";
 
 type DespachoConCliente = Despacho & { destinoCliente: Cliente };
@@ -125,6 +126,7 @@ function SelectorVehiculo({
   etiqueta,
   valor,
   opciones,
+  pesoMinimoKg,
   enOtraSugerencia,
   conSinVehiculo,
   onChange,
@@ -133,8 +135,9 @@ function SelectorVehiculo({
   etiqueta: string;
   valor: string | null;
   opciones: Vehiculo[];
-  /** Los que ya lleva otra sugerencia: se ven, pero no se pueden elegir
-   * (hay que cambiarlos primero allá). Valor: el número de esa sugerencia. */
+  pesoMinimoKg?: number;
+  /** Los que ya lleva otra sugerencia: se muestra el aviso informativo, pero
+   * siguen elegibles para reutilizar cualquier sugerencia libremente. */
   enOtraSugerencia: Map<string, number>;
   /** Ofrecer «sin vehículo» (no en un Morocho: sin motos deja de serlo). */
   conSinVehiculo: boolean;
@@ -158,10 +161,14 @@ function SelectorVehiculo({
           {conSinVehiculo && <SelectItem value={SIN_VEHICULO}>Sin vehículo (se asigna después)</SelectItem>}
           {opciones.map((v) => {
             const otra = v.id === valor ? undefined : enOtraSugerencia.get(v.id);
+            const excede = pesoMinimoKg != null && v.capacidadKg + 1e-6 < pesoMinimoKg;
             return (
-              <SelectItem key={v.id} value={v.id} disabled={otra != null}>
+              <SelectItem key={v.id} value={v.id} disabled={excede}>
                 {etiquetaVehiculo(v)}
-                {otra != null && <span className="text-muted-foreground"> · va en la sugerencia {otra}</span>}
+                {excede && <span className="text-destructive"> · supera capacidad</span>}
+                {!excede && otra != null && (
+                  <span className="text-muted-foreground"> · también en sugerencia {otra}</span>
+                )}
               </SelectItem>
             );
           })}
@@ -438,6 +445,10 @@ export function NuevaRutaWizard({
   const elegida = sugerencias?.find((s) => s.vehiculo.id === vehiculoId && (s.vehiculoApoyo?.id ?? null) === apoyoId);
   const vehiculoElegido = elegida?.vehiculo;
   const apoyoElegido = elegida?.vehiculoApoyo ?? null;
+  const capacidadElegida = vehiculoElegido
+    ? vehiculoElegido.capacidadKg + (apoyoElegido?.capacidadKg ?? 0)
+    : null;
+  const sobrepesoElegido = capacidadElegida != null && pesoSeleccionado - capacidadElegida > 1e-6;
   // Las motos salen en el día (pedido del cliente): con la sugerencia en
   // «solo motos» no se pide la hora, salvo que se elija a mano un vehículo
   // que no es moto. Por dentro sigue la hora por defecto (la próxima en
@@ -582,7 +593,7 @@ export function NuevaRutaWizard({
                 {plan.sugerencias.map((original, index) => {
                   const s = conCambio(original, index);
                   const paradas = s.despachoIds.map((id) => porId.get(id)).filter(Boolean) as DespachoConCliente[];
-                  // Los vehículos que ya lleva otra sugerencia no se ofrecen aquí.
+                  // Los vehículos que lleva otra sugerencia siguen elegibles (solo se informa en etiqueta).
                   const tomados = new Map(
                     plan.sugerencias.flatMap((otra, i) => {
                       if (i === index) return [];
@@ -668,9 +679,24 @@ export function NuevaRutaWizard({
                                 etiqueta="Vehículo y chofer"
                                 valor={s.vehiculo?.id ?? null}
                                 opciones={opciones}
+                                pesoMinimoKg={s.pesoKg}
                                 enOtraSugerencia={tomados}
                                 conSinVehiculo
                                 onChange={(id) => cambiarVehiculo(index, { vehiculoId: id, apoyoId: null })}
+                              />
+                            </div>
+                          )}
+                          {s.vehiculo && (
+                            <div className="max-w-sm pt-1">
+                              <BarraCapacidadKg
+                                pesoKg={s.pesoKg}
+                                capacidadKg={s.vehiculo.capacidadKg + (s.vehiculoApoyo?.capacidadKg ?? 0)}
+                                etiquetaVehiculo={
+                                  s.vehiculoApoyo
+                                    ? `${s.vehiculo.placa} + ${s.vehiculoApoyo.placa}`
+                                    : s.vehiculo.placa
+                                }
+                                compacta
                               />
                             </div>
                           )}
@@ -902,6 +928,17 @@ export function NuevaRutaWizard({
                   <span className="text-warning">sin vehículo (se asigna después)</span>
                 )}
               </p>
+              <div className="pt-1">
+                <BarraCapacidadKg
+                  pesoKg={pesoSeleccionado}
+                  capacidadKg={capacidadElegida}
+                  etiquetaVehiculo={
+                    vehiculoElegido && apoyoElegido
+                      ? `${vehiculoElegido.placa} + ${apoyoElegido.placa}`
+                      : vehiculoElegido?.placa ?? null
+                  }
+                />
+              </div>
               {/* Con tope de alto: el mapa de abajo tiene que seguir a la vista. */}
               <ul className="max-h-40 space-y-0.5 overflow-y-auto text-xs text-muted-foreground">
                 {despachosSeleccionados.map((d) => (
@@ -915,7 +952,7 @@ export function NuevaRutaWizard({
           )}
           <Button
             className="mt-4 w-full"
-            disabled={seleccionados.size === 0 || !salidaProgramada || creando}
+            disabled={seleccionados.size === 0 || !salidaProgramada || creando || sobrepesoElegido}
             onClick={crearRuta}
           >
             <RouteIcon />

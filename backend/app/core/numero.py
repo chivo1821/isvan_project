@@ -9,7 +9,11 @@ import psycopg
 
 
 def _proximo_correlativo(cur: psycopg.Cursor, tabla: str, prefijo: str) -> int:
-    cur.execute(f'SELECT "numero" FROM "{tabla}" WHERE "numero" LIKE %s ORDER BY "numero" DESC LIMIT 1', (f"{prefijo}-%",))
+    cur.execute(
+        f'SELECT "numero" FROM "{tabla}" WHERE "numero" ~ %s '
+        'ORDER BY split_part("numero", \'-\', 2)::bigint DESC LIMIT 1',
+        (f"^{prefijo}-[0-9]+$",),
+    )
     row = cur.fetchone()
     if not row:
         return 1

@@ -4,9 +4,11 @@ import { CalendarClockIcon, Undo2Icon } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { AvisosRuta } from "@/components/modules/rutas/avisos-ruta";
+import { BarraCapacidadKg } from "@/components/modules/rutas/barra-capacidad-kg";
 import { ProgramarRutaDialog } from "@/components/modules/rutas/programar-ruta-dialog";
 import { RecalcularRutaButton } from "@/components/modules/rutas/recalcular-ruta-button";
 import { ReversarDialog } from "@/components/modules/rutas/reversar-dialog";
+import { RutaDocumentosPdf } from "@/components/modules/rutas/ruta-documentos-pdf";
 import { SeguimientoDetalleMap } from "@/components/modules/seguimiento/seguimiento-detalle-map";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -39,6 +41,15 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
   const pendientes = ruta.despachos.filter((d) => d.estado !== "ENTREGADO");
   const entregadas = ruta.despachos.length - pendientes.length;
   const esCoordinador = usuarioActual?.rol === "ADMIN" || usuarioActual?.rol === "DESPACHOS";
+  const puedeDescargarPdf =
+    esCoordinador || usuarioActual?.rol === "APROBADOR";
+  const pesoTotalRuta = ruta.despachos.reduce(
+    (sum, d) => sum + d.items.reduce((s, i) => s + i.cantidad * i.pesoUnitarioKg, 0),
+    0
+  );
+  const capacidadEfectiva = ruta.vehiculo
+    ? ruta.vehiculo.capacidadKg + (ruta.vehiculoApoyo?.capacidadKg ?? 0)
+    : null;
   const puedeReversar = esCoordinador && rutaActiva && pendientes.length > 0;
   const reversada = ruta.estado === "CANCELADA" && ruta.canceladaEn;
   // Reprogramar y asignar vehículo: solo mientras no salió, y solo quien
@@ -63,12 +74,19 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
         }
         actions={
           <div className="flex flex-wrap items-center gap-3">
+            {puedeDescargarPdf && (
+              <RutaDocumentosPdf
+                rutaId={ruta.id}
+                rutaNumero={ruta.numero}
+                tieneDespachos={ruta.despachos.length > 0}
+              />
+            )}
             {puedeProgramar && agenda && (
               <ProgramarRutaDialog
                 ruta={ruta}
                 vehiculos={agenda.vehiculos}
                 libres={enAgenda?.vehiculosLibres}
-                pesoKg={enAgenda?.pesoKg}
+                pesoKg={enAgenda?.pesoKg ?? pesoTotalRuta}
                 clientes={new Set(ruta.despachos.map((d) => d.destinoClienteId)).size}
               />
             )}
@@ -104,12 +122,25 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
       />
 
       {ruta.estado !== "CANCELADA" && (
-        <p className="flex items-center gap-1.5 text-sm">
-          <CalendarClockIcon className="size-4 text-muted-foreground" aria-hidden />
-          {ruta.estado === "PLANIFICADA" ? "Sale del almacén el " : "Salida programada: "}
-          <span className="font-medium">{formatDateTime(ruta.salidaProgramada)}</span>
-          {ruta.iniciadaEn && <span className="text-muted-foreground">· salió el {formatDateTime(ruta.iniciadaEn)}</span>}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <p className="flex items-center gap-1.5 text-sm">
+            <CalendarClockIcon className="size-4 text-muted-foreground" aria-hidden />
+            {ruta.estado === "PLANIFICADA" ? "Sale del almacén el " : "Salida programada: "}
+            <span className="font-medium">{formatDateTime(ruta.salidaProgramada)}</span>
+            {ruta.iniciadaEn && <span className="text-muted-foreground">· salió el {formatDateTime(ruta.iniciadaEn)}</span>}
+          </p>
+          <div className="w-full max-w-xs">
+            <BarraCapacidadKg
+              pesoKg={pesoTotalRuta}
+              capacidadKg={capacidadEfectiva}
+              etiquetaVehiculo={
+                ruta.vehiculo && ruta.vehiculoApoyo
+                  ? `${ruta.vehiculo.placa} + ${ruta.vehiculoApoyo.placa}`
+                  : ruta.vehiculo?.placa ?? null
+              }
+            />
+          </div>
+        </div>
       )}
       <AvisosRuta avisos={ruta.avisos} />
 

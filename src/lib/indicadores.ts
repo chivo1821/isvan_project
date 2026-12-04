@@ -9,6 +9,69 @@ export type { ColumnaLeida };
 export type Empresa = "ISVAN" | "TRALOG";
 export const EMPRESAS: Empresa[] = ["ISVAN", "TRALOG"];
 
+export type DevolucionPorArea = {
+  areaId: string | null;
+  codigo: string;
+  nombre: string;
+  documentos: number;
+  montoUsd: number;
+  pctSobreBruta: number | null;
+};
+
+export type DevolucionPorMotivo = {
+  motivoId: string;
+  nombre: string;
+  areaNombre: string;
+  documentos: number;
+  montoUsd: number;
+};
+
+export type MotivoDevolucionVenta = {
+  id: string;
+  areaImputableId: string;
+  nombre: string;
+  activo: boolean;
+};
+
+export type AreaImputable = {
+  id: string;
+  codigo: string;
+  nombre: string;
+  activa: boolean;
+  orden: number;
+  motivos: MotivoDevolucionVenta[];
+};
+
+export type EstadoClasificacionDevolucion = "PENDIENTE" | "CLASIFICADA" | "TODAS";
+
+export type DocumentoDevolucion = {
+  empresa: Empresa;
+  codTipoDoc: string;
+  numDoc: string;
+  fecha: string;
+  clienteCodigo: string;
+  clienteNombre: string | null;
+  ruta: string | null;
+  cajas: number;
+  montoUsd: number;
+  montoBs: number;
+  clasificacionId: string | null;
+  areaImputableId: string | null;
+  areaCodigo: string | null;
+  areaNombre: string | null;
+  motivoId: string | null;
+  motivoNombre: string | null;
+  observacion: string | null;
+  clasificadoEn: string | null;
+  clasificadoPor: string | null;
+};
+
+export type PendientesDevolucionResponse = {
+  pendientesCount: number;
+  totalCount: number;
+  documentos: DocumentoDevolucion[];
+};
+
 export type Indicadores = {
   filas: number;
   ventaNeta: number;
@@ -37,6 +100,9 @@ export type Indicadores = {
   /** Fracción 0..1. */
   margenPct: number | null;
   ticketPromedio: number | null;
+  devolucionesPorArea: DevolucionPorArea[];
+  devolucionesPorMotivo: DevolucionPorMotivo[];
+  devolucionesPendientesClasificar: number;
 };
 
 /** Cambio contra el período anterior: fracción de cambio para los montos,

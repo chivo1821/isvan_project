@@ -163,12 +163,83 @@ def completar(fila: dict) -> dict:
     return r
 
 
+def _desglose_devoluciones(cur, condicion: str, params: dict, venta_bruta: float) -> tuple[list[dict], list[dict], int]:
+    """Desglose de devoluciones fiscales por area imputable y por motivo."""
+    filtro_dev = f'{condicion} AND v."tipoMovimiento" = \'DEVOLUCION\''
+    cur.execute(
+        'SELECT ai."id" AS "areaId", '
+        'COALESCE(ai."codigo", \'SIN_CLASIFICAR\') AS "codigo", '
+        'COALESCE(ai."nombre", \'Sin clasificar\') AS "nombre", '
+        f'{_DOCUMENTO_DISTINTO} AS "documentos", '
+        'COALESCE(-SUM(v."montoUsd"), 0) AS "montoUsd" '
+        f'{FUENTE} '
+        'LEFT JOIN "ClasificacionDevolucionVenta" cdv '
+        'ON cdv."empresa" = v."empresa" AND cdv."codTipoDoc" = v."codTipoDoc" AND cdv."numDoc" = v."numDoc" '
+        'LEFT JOIN "AreaImputable" ai ON ai."id" = cdv."areaImputableId" '
+        f'{filtro_dev} '
+        'GROUP BY ai."id", ai."codigo", ai."nombre" '
+        'ORDER BY "montoUsd" DESC, "nombre" ASC',
+        params,
+    )
+    por_area = []
+    pendientes = 0
+    for fila in cur.fetchall():
+        monto = float(fila["montoUsd"] or 0)
+        docs = int(fila["documentos"] or 0)
+        if fila["areaId"] is None:
+            pendientes += docs
+        por_area.append({
+            "areaId": fila["areaId"],
+            "codigo": fila["codigo"],
+            "nombre": fila["nombre"],
+            "documentos": docs,
+            "montoUsd": monto,
+            "pctSobreBruta": _div(monto, venta_bruta),
+        })
+
+    cur.execute(
+        'SELECT m."id" AS "motivoId", m."nombre" AS "nombre", ai."nombre" AS "areaNombre", '
+        f'{_DOCUMENTO_DISTINTO} AS "documentos", '
+        'COALESCE(-SUM(v."montoUsd"), 0) AS "montoUsd" '
+        f'{FUENTE} '
+        'JOIN "ClasificacionDevolucionVenta" cdv '
+        'ON cdv."empresa" = v."empresa" AND cdv."codTipoDoc" = v."codTipoDoc" AND cdv."numDoc" = v."numDoc" '
+        'JOIN "MotivoDevolucionVenta" m ON m."id" = cdv."motivoId" '
+        'JOIN "AreaImputable" ai ON ai."id" = m."areaImputableId" '
+        f'{filtro_dev} '
+        'GROUP BY m."id", m."nombre", ai."nombre" '
+        'ORDER BY "montoUsd" DESC, m."nombre" ASC',
+        params,
+    )
+    por_motivo = [
+        {
+            "motivoId": fila["motivoId"],
+            "nombre": fila["nombre"],
+            "areaNombre": fila["areaNombre"],
+            "documentos": int(fila["documentos"] or 0),
+            "montoUsd": float(fila["montoUsd"] or 0),
+        }
+        for fila in cur.fetchall()
+    ]
+    return por_area, por_motivo, pendientes
+
+
 def calcular(cur, f: Filtros) -> dict | None:
     """Indicadores del periodo, o None si no hay ninguna venta en el."""
     condicion, params = where(f)
     cur.execute(f"SELECT {SELECT_SUMAS} {FUENTE} {condicion}", params)
     fila = cur.fetchone()
-    return completar(fila) if fila and fila["filas"] else None
+    if not fila or not fila["filas"]:
+        return None
+    r = completar(fila)
+    if r["documentosDevolucion"] > 0:
+        por_area, por_motivo, pendientes = _desglose_devoluciones(cur, condicion, params, r["ventaBruta"])
+    else:
+        por_area, por_motivo, pendientes = [], [], 0
+    r["devolucionesPorArea"] = por_area
+    r["devolucionesPorMotivo"] = por_motivo
+    r["devolucionesPendientesClasificar"] = pendientes
+    return r
 
 
 def variacion(actual: dict, anterior: dict | None) -> dict:
@@ -176,6 +247,8 @@ def variacion(actual: dict, anterior: dict | None) -> dict:
     que comparar: un 0 diria "no cambio" y seria mentira."""
     resultado: dict[str, float | None] = {}
     for clave, valor in actual.items():
+        if isinstance(valor, (list, dict)):
+            continue
         previo = anterior.get(clave) if anterior else None
         if valor is None or previo is None:
             resultado[clave] = None

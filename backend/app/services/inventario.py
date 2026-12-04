@@ -230,17 +230,43 @@ def devolver_de_documento(
         raise HTTPException(409, "Se devuelven mas cajas de las que salieron con el documento")
 
 
-def existencias(cur, empresa_id: str, almacen_id: str | None = None) -> list[dict]:
+def exigir_almacen_vendible(cur, almacen_id: str, *, status_no_vendible: int = 400) -> dict:
+    """Verifica que el almacen exista, este activo y tenga permiteVenta = true."""
+    cur.execute(
+        'SELECT "id", "nombre", "activo", "permiteVenta", "clasificacion" FROM "Almacen" WHERE "id" = %s',
+        (almacen_id,),
+    )
+    alm = cur.fetchone()
+    if not alm:
+        raise HTTPException(400, "Almacen desconocido")
+    if not alm["activo"] or not alm["permiteVenta"]:
+        raise HTTPException(status_no_vendible, "El almacen seleccionado no esta habilitado para ventas")
+    return alm
+
+
+def existencias(
+    cur,
+    empresa_id: str,
+    almacen_id: str | None = None,
+    *,
+    solo_vendibles: bool = False,
+) -> list[dict]:
     """Por producto: existencia, reservado, disponible, los 3 costos con sus
     valorizaciones totales y sus lotes."""
+    filtro_vendible = 'AND a."activo" = true AND a."permiteVenta" = true ' if solo_vendibles else ""
     cur.execute(
         'SELECT p."id" AS "productoId", p."codigo", p."nombre", p."grupo", p."unidadesPorCaja", '
         'p."ultimoCostoCajaUsd", p."ultimoCostoCajaBs", '
         'p."costoPromedioCajaUsd", p."costoPromedioCajaBs", '
         'p."costoPresupuestarioCajaUsd", p."modoPresupuestario", p."porcentajePresupuestario", '
-        'e."almacenId", e."loteId", l."numero" AS "lote", l."vencimiento", e."cajas" '
-        'FROM "Existencia" e JOIN "Producto" p ON p."id" = e."productoId" JOIN "Lote" l ON l."id" = e."loteId" '
-        'WHERE p."empresaId" = %s AND (%s::text IS NULL OR e."almacenId" = %s) AND e."cajas" <> 0 '
+        'e."almacenId", a."nombre" AS "almacenNombre", a."clasificacion" AS "almacenClasificacion", '
+        'a."permiteVenta", a."activo" AS "almacenActivo", '
+        'e."loteId", l."numero" AS "lote", l."vencimiento", e."cajas" '
+        'FROM "Existencia" e '
+        'JOIN "Producto" p ON p."id" = e."productoId" '
+        'JOIN "Lote" l ON l."id" = e."loteId" '
+        'JOIN "Almacen" a ON a."id" = e."almacenId" '
+        f'WHERE p."empresaId" = %s AND (%s::text IS NULL OR e."almacenId" = %s) {filtro_vendible}AND e."cajas" <> 0 '
         'ORDER BY p."grupo", p."nombre", l."vencimiento" NULLS LAST',
         (empresa_id, almacen_id, almacen_id),
     )
@@ -257,6 +283,10 @@ def existencias(cur, empresa_id: str, almacen_id: str | None = None) -> list[dic
             "grupo": f["grupo"],
             "unidadesPorCaja": f["unidadesPorCaja"],
             "almacenId": f["almacenId"],
+            "almacenNombre": f["almacenNombre"],
+            "almacenClasificacion": f["almacenClasificacion"],
+            "permiteVenta": bool(f["permiteVenta"]),
+            "almacenActivo": bool(f["almacenActivo"]),
             "cajas": CERO,
             "lotes": [],
         })

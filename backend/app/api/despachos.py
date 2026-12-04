@@ -18,7 +18,7 @@ from app.core.db import get_connection
 from app.core.fechas import ahora_utc
 from app.core.permisos import es_de_su_vehiculo, es_repartidor, vehiculo_asignado
 from app.core.excel_utils import mapear_columnas, normalizar_encabezado, valor_a_texto
-from app.services import cartera, reversos
+from app.services import cartera, planificacion as pl, reversos
 from app.services.ventas_import import ALIAS_COLUMNAS as ALIAS_VENTAS
 from app.services.ventas_import import describir_columnas, reconocer_columnas
 from app.core.numero import siguiente_numero, siguientes_numeros
@@ -30,8 +30,11 @@ from app.schemas import (
     Despacho,
     DespachoAprobacionCreate,
     DespachoCreate,
+    DevolucionesPendientesResponse,
     ImportarExcelConfirmarRequest,
     ImportarExcelPreviewResponse,
+    RevisarDevolucionResponse,
+    RevisarTodasDevolucionesResponse,
     ReversarRutaRequest,
 )
 
@@ -176,6 +179,101 @@ def listar_despachos_disponibles_para_ruta():
         return _con_items_lote(cur, cur.fetchall())
 
 
+@router.get(
+    "/devoluciones-pendientes",
+    response_model=DevolucionesPendientesResponse,
+    dependencies=[Depends(requiere_rol("DESPACHOS", "APROBADOR"))],
+)
+def listar_devoluciones_pendientes(
+    incluirRevisados: bool = False,
+    limite: int = Query(default=100, ge=1, le=500),
+):
+    """Bandeja de devoluciones de rutas (DespachoReverso) para planificadores.
+    Conserva el motivo libre original sin mezclar Areas Imputables."""
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT COUNT(*) AS "n" FROM "DespachoReverso" WHERE "revisadoEn" IS NULL')
+        pendientes = int(cur.fetchone()["n"])
+        filtro = "" if incluirRevisados else 'WHERE rv."revisadoEn" IS NULL'
+        cur.execute(
+            f"""
+            SELECT rv."id", rv."despachoId", d."numero" AS "despachoNumero",
+                   d."numeroDocumento", d."tipoDocumento",
+                   d."estado"::text AS "despachoEstado",
+                   d."rutaId" AS "despachoRutaActualId",
+                   rv."rutaId", r."numero" AS "rutaNumero",
+                   c."id" AS "clienteId", c."codigo" AS "clienteCodigo",
+                   c."nombre" AS "clienteNombre", c."empresa"::text AS "empresa",
+                   u."nombre" AS "usuario", u."rol"::text AS "rol",
+                   rv."alcance"::text AS "alcance", rv."motivo",
+                   rv."estadoAnterior"::text AS "estadoAnterior",
+                   rv."fecha", rv."llegadaEn", rv."revisadoEn",
+                   rev."nombre" AS "revisadoPor"
+            FROM "DespachoReverso" rv
+            JOIN "Despacho" d ON d."id" = rv."despachoId"
+            JOIN "Ruta" r ON r."id" = rv."rutaId"
+            JOIN "Cliente" c ON c."id" = d."destinoClienteId"
+            JOIN "Usuario" u ON u."id" = rv."usuarioId"
+            LEFT JOIN "Usuario" rev ON rev."id" = rv."revisadoPorId"
+            {filtro}
+            ORDER BY (rv."revisadoEn" IS NOT NULL), rv."fecha" DESC
+            LIMIT %s
+            """,
+            (limite,),
+        )
+        return {"pendientes": pendientes, "items": cur.fetchall()}
+
+
+@router.post(
+    "/devoluciones/revisar-todos",
+    response_model=RevisarTodasDevolucionesResponse,
+)
+def revisar_todas_devoluciones(usuario: dict = Depends(requiere_rol("DESPACHOS", "APROBADOR"))):
+    """Marca todas las devoluciones de rutas pendientes como revisadas."""
+    ahora = ahora_utc()
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'UPDATE "DespachoReverso" SET "revisadoEn" = %s, "revisadoPorId" = %s '
+            'WHERE "revisadoEn" IS NULL',
+            (ahora, usuario["id"]),
+        )
+        revisados = cur.rowcount
+        conn.commit()
+    return {"revisados": revisados, "pendientes": 0}
+
+
+@router.post(
+    "/devoluciones/{reverso_id}/revisar",
+    response_model=RevisarDevolucionResponse,
+)
+def revisar_devolucion(
+    reverso_id: str,
+    usuario: dict = Depends(requiere_rol("DESPACHOS", "APROBADOR")),
+):
+    """Marca una devolucion de ruta puntual como revisada por el planificador."""
+    ahora = ahora_utc()
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'UPDATE "DespachoReverso" '
+            'SET "revisadoEn" = COALESCE("revisadoEn", %s), "revisadoPorId" = COALESCE("revisadoPorId", %s) '
+            'WHERE "id" = %s RETURNING "id", "revisadoEn", "revisadoPorId"',
+            (ahora, usuario["id"], reverso_id),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            raise HTTPException(404, "Devolucion no encontrada")
+        cur.execute('SELECT "nombre" FROM "Usuario" WHERE "id" = %s', (fila["revisadoPorId"],))
+        rev_u = cur.fetchone()
+        cur.execute('SELECT COUNT(*) AS "n" FROM "DespachoReverso" WHERE "revisadoEn" IS NULL')
+        pendientes = int(cur.fetchone()["n"])
+        conn.commit()
+    return {
+        "id": fila["id"],
+        "revisadoEn": fila["revisadoEn"],
+        "revisadoPor": rev_u["nombre"] if rev_u else usuario["nombre"],
+        "pendientes": pendientes,
+    }
+
+
 @router.get("/{despacho_id}", response_model=Despacho)
 def obtener_despacho(despacho_id: str, usuario: dict = Depends(get_current_user)):
     with get_connection() as conn, conn.cursor() as cur:
@@ -199,10 +297,12 @@ def _con_reversos(cur, despacho_row: dict) -> dict:
     """Las veces que salio de una ruta sin entregarse (ver
     app/services/reversos.py), de la mas reciente a la mas vieja."""
     cur.execute(
-        'SELECT rv."fecha", rv."rutaId", r."numero" AS "rutaNumero", u."nombre" AS "usuario", '
-        'u."rol"::text AS "rol", rv."alcance"::text AS "alcance", rv."motivo", rv."llegadaEn" '
+        'SELECT rv."id", rv."fecha", rv."rutaId", r."numero" AS "rutaNumero", u."nombre" AS "usuario", '
+        'u."rol"::text AS "rol", rv."alcance"::text AS "alcance", rv."motivo", rv."llegadaEn", '
+        'rv."revisadoEn", rev."nombre" AS "revisadoPor" '
         'FROM "DespachoReverso" rv JOIN "Ruta" r ON r."id" = rv."rutaId" '
         'JOIN "Usuario" u ON u."id" = rv."usuarioId" '
+        'LEFT JOIN "Usuario" rev ON rev."id" = rv."revisadoPorId" '
         'WHERE rv."despachoId" = %s ORDER BY rv."fecha" DESC',
         (despacho_row["id"],),
     )
@@ -863,15 +963,29 @@ def ajustar_cantidad_item(despacho_id: str, item_id: str, data: ActualizarCantid
     """El coordinador ajusta a mano cuanto se va a despachar de un item,
     mientras el despacho no haya salido del almacen."""
     with get_connection() as conn, conn.cursor() as cur:
-        cur.execute('SELECT * FROM "Despacho" WHERE "id" = %s', (despacho_id,))
+        # Orden de locks consistente con rutas.py: Ruta -> Despacho -> DespachoItem
+        cur.execute('SELECT "rutaId" FROM "Despacho" WHERE "id" = %s', (despacho_id,))
+        prev = cur.fetchone()
+        if not prev:
+            raise HTTPException(404, "Despacho no encontrado")
+
+        ruta = None
+        if prev["rutaId"]:
+            cur.execute('SELECT "id", "vehiculoId", "vehiculoApoyoId" FROM "Ruta" WHERE "id" = %s FOR UPDATE', (prev["rutaId"],))
+            ruta = cur.fetchone()
+
+        cur.execute('SELECT * FROM "Despacho" WHERE "id" = %s FOR UPDATE', (despacho_id,))
         despacho = cur.fetchone()
         if not despacho:
             raise HTTPException(404, "Despacho no encontrado")
+        if despacho["rutaId"] != prev["rutaId"]:
+            raise HTTPException(409, "El despacho cambio de ruta mientras tanto: intenta de nuevo")
         if despacho["estado"] not in ("PENDIENTE_APROBACION", "APROBADO"):
             raise HTTPException(400, "Ya no se puede ajustar la cantidad de este despacho")
 
+        # Releer el item despues de tomar los locks de Ruta y Despacho
         cur.execute(
-            'SELECT * FROM "DespachoItem" WHERE "id" = %s AND "despachoId" = %s',
+            'SELECT * FROM "DespachoItem" WHERE "id" = %s AND "despachoId" = %s FOR UPDATE',
             (item_id, despacho_id),
         )
         item = cur.fetchone()
@@ -882,6 +996,11 @@ def ajustar_cantidad_item(despacho_id: str, item_id: str, data: ActualizarCantid
                 400,
                 f'La cantidad debe estar entre 0 y lo solicitado ({item["cantidadSolicitada"]})',
             )
+
+        if ruta and ruta["vehiculoId"] and data.cantidad > item["cantidad"]:
+            peso_actual = pl.peso_total_ruta(cur, despacho["rutaId"])
+            delta = (data.cantidad - item["cantidad"]) * float(item["pesoUnitarioKg"])
+            pl.validar_capacidad_vehiculo(cur, ruta["vehiculoId"], ruta.get("vehiculoApoyoId"), peso_actual + delta)
 
         cur.execute('UPDATE "DespachoItem" SET "cantidad" = %s WHERE "id" = %s', (data.cantidad, item_id))
         conn.commit()

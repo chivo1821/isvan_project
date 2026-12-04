@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from fastapi import HTTPException
+
 from app.core.conductor import CONDUCTOR_DEL_VEHICULO
 from app.core.fechas import a_caracas, ahora_utc
 from app.core.ubicacion import sin_ubicacion
@@ -179,6 +181,67 @@ def _pesos(cur, ruta_ids: list[str]) -> dict[str, float]:
     return {f["rutaId"]: f["kg"] for f in cur.fetchall()}
 
 
+def _fmt_kg(valor: float) -> str:
+    redondeado = round(float(valor), 2)
+    if abs(redondeado - round(redondeado)) < 1e-6:
+        return f"{int(round(redondeado)):,}".replace(",", ".")
+    return f"{redondeado:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def peso_total_despachos(cur, despacho_ids: list[str]) -> float:
+    """Peso total (kg) de un conjunto de despachos: SUM(cantidad * pesoUnitarioKg)."""
+    if not despacho_ids:
+        return 0.0
+    cur.execute(
+        'SELECT COALESCE(SUM("cantidad" * "pesoUnitarioKg"), 0)::float AS "kg" '
+        'FROM "DespachoItem" WHERE "despachoId" = ANY(%s)',
+        (list(despacho_ids),),
+    )
+    return float(cur.fetchone()["kg"])
+
+
+def peso_total_ruta(cur, ruta_id: str) -> float:
+    """Peso total (kg) de todos los despachos actualmente asignados a una ruta."""
+    cur.execute(
+        'SELECT COALESCE(SUM(i."cantidad" * i."pesoUnitarioKg"), 0)::float AS "kg" '
+        'FROM "Despacho" d JOIN "DespachoItem" i ON i."despachoId" = d."id" '
+        'WHERE d."rutaId" = %s',
+        (ruta_id,),
+    )
+    return float(cur.fetchone()["kg"])
+
+
+def validar_capacidad_vehiculo(
+    cur,
+    vehiculo_id: str | None,
+    apoyo_id: str | None,
+    peso_kg: float,
+) -> None:
+    """Bloqueo estricto (HTTP 409) cuando la carga supera la capacidad del vehiculo
+    (o la suma de ambas motos en un Morocho)."""
+    if not vehiculo_id:
+        return
+    ids = [v for v in (vehiculo_id, apoyo_id) if v]
+    cur.execute(
+        'SELECT "id", "placa", "capacidadKg"::float AS "capacidadKg" FROM "Vehiculo" WHERE "id" = ANY(%s)',
+        (ids,),
+    )
+    por_id = {v["id"]: v for v in cur.fetchall()}
+    principal = por_id.get(vehiculo_id)
+    if not principal:
+        return
+    apoyo = por_id.get(apoyo_id) if apoyo_id else None
+    capacidad = float(principal["capacidadKg"]) + (float(apoyo["capacidadKg"]) if apoyo else 0.0)
+    exceso = peso_kg - capacidad
+    if exceso > 1e-6:
+        placa_txt = f"{principal['placa']} + {apoyo['placa']}" if apoyo else principal["placa"]
+        raise HTTPException(
+            409,
+            f"La carga total ({_fmt_kg(peso_kg)} kg) supera la capacidad máxima del vehículo "
+            f"{placa_txt} ({_fmt_kg(capacidad)} kg) por {_fmt_kg(exceso)} kg.",
+        )
+
+
 def avisos_de(cur, rutas: list[dict]) -> dict[str, list[dict]]:
     """Los avisos de cada ruta activa: lo que alguien tiene que resolver
     antes de la salida. Las completadas y canceladas no llevan."""
@@ -213,8 +276,9 @@ def avisos_de(cur, rutas: list[dict]) -> dict[str, list[dict]]:
     ]
     lejanias = _distancias_max_por_ruta(cur, motos)
     limite_moto = configuracion.leer(cur, "motoDistanciaMaxKm") if motos else None
-    morochos = [r["id"] for r in activas if r.get("vehiculoApoyoId")]
-    pesos = _pesos(cur, morochos)
+    con_vehiculo = [r["id"] for r in activas if r.get("vehiculoId")]
+    pesos = _pesos(cur, con_vehiculo)
+    morochos = {r["id"] for r in activas if r.get("vehiculoApoyoId")}
     limite_morocho = configuracion.leer(cur, "morochoMaxKg") if morochos else None
     ahora = ahora_utc()
 
@@ -268,17 +332,30 @@ def avisos_de(cur, rutas: list[dict]) -> dict[str, list[dict]]:
                         f"(el máximo para motos es {limite_moto:g} km)"
                     ),
                 })
-        if r["id"] in pesos and limite_morocho is not None:
+        if r["id"] in pesos and r.get("vehiculoId"):
             capacidad = sum(vehiculos.get(v, {}).get("capacidadKg") or 0 for v in vehiculos_de(r))
-            tope = min(limite_morocho, capacidad)
-            if pesos[r["id"]] > tope:
+            if capacidad > 0 and pesos[r["id"]] - capacidad > 1e-6:
+                placas = " + ".join(
+                    vehiculos[v]["placa"] for v in vehiculos_de(r) if v in vehiculos
+                )
+                exceso = pesos[r["id"]] - capacidad
                 avisos.append({
-                    "tipo": "MOROCHO_PESADO",
+                    "tipo": "SOBREPESO",
                     "mensaje": (
-                        f"El Morocho lleva {pesos[r['id']]:,.0f} kg y entre las dos motos pueden "
-                        f"{tope:,.0f} kg (máximo de un Morocho: {limite_morocho:g} kg)"
+                        f"La carga total ({_fmt_kg(pesos[r['id']])} kg) supera la capacidad máxima del vehículo "
+                        f"{placas} ({_fmt_kg(capacidad)} kg) por {_fmt_kg(exceso)} kg."
                     ),
                 })
+            elif r["id"] in morochos and limite_morocho is not None:
+                tope = min(limite_morocho, capacidad)
+                if pesos[r["id"]] > tope:
+                    avisos.append({
+                        "tipo": "MOROCHO_PESADO",
+                        "mensaje": (
+                            f"El Morocho lleva {pesos[r['id']]:,.0f} kg y entre las dos motos pueden "
+                            f"{tope:,.0f} kg (máximo de un Morocho: {limite_morocho:g} kg)"
+                        ),
+                    })
         if r["estado"] != "PLANIFICADA":
             continue
         if es_moto:
