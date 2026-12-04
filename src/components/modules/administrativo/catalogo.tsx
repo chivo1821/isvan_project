@@ -5,6 +5,9 @@ import { useRouter } from "next/navigation";
 import {
   AlertTriangleIcon,
   Columns3Icon,
+  DownloadIcon,
+  FileSpreadsheetIcon,
+  FileTextIcon,
   LayoutListIcon,
   RefreshCwIcon,
   SearchIcon,
@@ -20,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { apiGet, apiPost, apiPostForm, apiPut, mensajeDeError } from "@/lib/api-client";
+import { API_URL, apiGet, apiPost, apiPostForm, apiPut, mensajeDeError } from "@/lib/api-client";
 import { formatNumero, formatUsd } from "@/lib/constants";
 import {
   IMPUESTO,
@@ -327,6 +330,25 @@ export function PreciosListas({ empresaId, listas }: { empresaId: string; listas
     return comparativa.productos.filter((p) => `${p.codigo} ${p.nombre} ${p.grupo ?? ""}`.toLowerCase().includes(t));
   }, [comparativa, buscar]);
 
+  async function descargarArchivo(ruta: string, nombreArchivo: string, mensajeOk: string) {
+    try {
+      const res = await fetch(`${API_URL}${ruta}`, { credentials: "include" });
+      if (!res.ok) throw new Error("No se pudo generar el archivo");
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = nombreArchivo;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      toast.success(mensajeOk);
+    } catch (err) {
+      toast.error("No se pudo descargar", { description: mensajeDeError(err, "Error al exportar") });
+    }
+  }
+
   async function guardar() {
     if (!listaIdEfectivo) return;
     const lista = Object.entries(cambios)
@@ -512,6 +534,36 @@ export function PreciosListas({ empresaId, listas }: { empresaId: string; listas
                 <Button size="sm" onClick={guardar} disabled={Object.keys(cambios).length === 0} className="h-8 text-xs">
                   Guardar {Object.keys(cambios).length > 0 ? `(${Object.keys(cambios).length})` : ""} cambios
                 </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 text-xs"
+                  onClick={() =>
+                    descargarArchivo(
+                      `/catalogo/listas/${listaIdEfectivo}/precios/excel`,
+                      `lista_${listaActual?.codigo ?? "precios"}.xlsx`,
+                      "Lista exportada a Excel"
+                    )
+                  }
+                >
+                  <FileSpreadsheetIcon className="size-3.5" /> Excel
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 text-xs"
+                  onClick={() =>
+                    descargarArchivo(
+                      `/catalogo/listas/${listaIdEfectivo}/precios/pdf`,
+                      `lista_comercial_${listaActual?.codigo ?? "precios"}.pdf`,
+                      "PDF comercial descargado"
+                    )
+                  }
+                >
+                  <FileTextIcon className="size-3.5" /> PDF Comercial
+                </Button>
                 <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-input bg-muted/20 px-2.5 text-xs hover:bg-muted/40">
                   <UploadIcon className="size-3.5" /> Importar Excel
                   <input
@@ -525,14 +577,31 @@ export function PreciosListas({ empresaId, listas }: { empresaId: string; listas
             )}
 
             {modo === "COMPARATIVA" && (
-              <Button
-                size="sm"
-                onClick={guardarComparativa}
-                disabled={totalCambiosComp === 0 || guardandoComp}
-                className="h-8 text-xs"
-              >
-                {guardandoComp ? "Guardando..." : `Guardar ${totalCambiosComp > 0 ? `(${totalCambiosComp})` : ""} cambios`}
-              </Button>
+              <>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 gap-1.5 text-xs"
+                  onClick={() =>
+                    descargarArchivo(
+                      `/catalogo/listas/comparativa/excel?empresaId=${empresaId}`,
+                      "comparativa_precios.xlsx",
+                      "Comparativa exportada a Excel"
+                    )
+                  }
+                >
+                  <DownloadIcon className="size-3.5" /> Exportar Excel
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={guardarComparativa}
+                  disabled={totalCambiosComp === 0 || guardandoComp}
+                  className="h-8 text-xs"
+                >
+                  {guardandoComp ? "Guardando..." : `Guardar ${totalCambiosComp > 0 ? `(${totalCambiosComp})` : ""} cambios`}
+                </Button>
+              </>
             )}
           </div>
         </div>

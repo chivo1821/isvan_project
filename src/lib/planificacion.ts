@@ -1,3 +1,4 @@
+import { API_URL } from "@/lib/api-client";
 import type { AvisoRuta, EstadoRuta, Vehiculo } from "@/lib/mock-data/types";
 
 // Fechas de la planificación de rutas, siempre en hora de Caracas (UTC-4
@@ -92,12 +93,20 @@ export type VehiculoOpcion = Pick<Vehiculo, "id" | "placa" | "tipo" | "capacidad
   conductor?: string | null;
 };
 
+export type AlmacenOpcion = {
+  id: string;
+  nombre: string;
+  codigo?: string | null;
+  clasificacion?: string | null;
+};
+
 export type PedidoAgenda = {
   id: string;
   numero: string;
   numeroDocumento: string;
   tipoDocumento: string | null;
   estado: string;
+  empresa?: "ISVAN" | "TRALOG" | string;
   codigoCliente: string;
   cliente: string;
   ciudad: string | null;
@@ -110,6 +119,8 @@ export type RutaAgenda = {
   id: string;
   numero: string;
   estado: EstadoRuta;
+  origenId?: string;
+  origenNombre?: string | null;
   salidaProgramada: string;
   iniciadaEn: string | null;
   completadaEn: string | null;
@@ -118,8 +129,10 @@ export type RutaAgenda = {
   vehiculoId: string | null;
   /** Morocho: la segunda moto. */
   vehiculoApoyoId: string | null;
+  empresas?: string[];
   pedidos: PedidoAgenda[];
   pesoKg: number;
+  capacidadKg?: number | null;
   avisos: AvisoRuta[];
   vehiculosLibres: string[] | null;
 };
@@ -131,7 +144,91 @@ export type Agenda = {
   /** Planificadas que debían salir antes de `desde` y siguen sin salir. */
   atrasadas: RutaAgenda[];
   vehiculos: VehiculoOpcion[];
+  almacenes?: AlmacenOpcion[];
 };
+
+/** Devoluciones de rutas (DespachoReverso) para bandeja de planificadores. */
+export type DevolucionRutaItem = {
+  id: string;
+  despachoId: string;
+  despachoNumero: string;
+  numeroDocumento: string;
+  tipoDocumento: string | null;
+  despachoEstado: string;
+  despachoRutaActualId: string | null;
+  rutaId: string;
+  rutaNumero: string;
+  clienteId: string;
+  clienteCodigo: string;
+  clienteNombre: string;
+  empresa: string;
+  usuario: string;
+  rol: string;
+  alcance: "RUTA" | "DESPACHO" | "REPARTIDOR";
+  motivo: string;
+  estadoAnterior: string;
+  fecha: string;
+  llegadaEn: string | null;
+  revisadoEn: string | null;
+  revisadoPor: string | null;
+};
+
+export type DevolucionesPendientes = {
+  pendientes: number;
+  items: DevolucionRutaItem[];
+};
+
+export const EVENTO_DEVOLUCIONES = "devoluciones-rutas-actualizadas";
+
+export function notificarDevolucionesActualizadas(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(EVENTO_DEVOLUCIONES));
+  }
+}
+
+/** Descarga un PDF (GET o POST JSON) desde la API usando la sesión del navegador. */
+export async function descargarPdfApi(
+  path: string,
+  opciones?: { method?: "GET" | "POST"; body?: unknown; fallbackFilename?: string }
+): Promise<{ filename: string; guiasHeader: string | null }> {
+  const method = opciones?.method ?? "GET";
+  const res = await fetch(`${API_URL}${path}`, {
+    method,
+    credentials: "include",
+    headers: opciones?.body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: opciones?.body !== undefined ? JSON.stringify(opciones.body) : undefined,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    let detalle = `Error ${res.status} al descargar el PDF`;
+    try {
+      const data = await res.json();
+      if (typeof data?.detail === "string") detalle = data.detail;
+      else if (data?.detail && typeof data.detail === "object" && "mensaje" in data.detail) {
+        detalle = String(data.detail.mensaje);
+      }
+    } catch {
+      // respuesta no JSON
+    }
+    throw new Error(detalle);
+  }
+  const blob = await res.blob();
+  const disp = res.headers.get("Content-Disposition") ?? "";
+  const match = disp.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] ?? opciones?.fallbackFilename ?? "documento.pdf";
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return { filename, guiasHeader: res.headers.get("X-Guias-Numeros") };
+}
 
 /** GET /rutas/configuracion */
 export type AjustePlanificacion = {

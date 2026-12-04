@@ -201,9 +201,7 @@ def crear_pedido(data: PedidoDatos, usuario: dict = Depends(requiere_permiso("ve
             # Reenvio del mismo pedido (la app sin senal): se devuelve el que ya esta.
             return _pedido_json(*_pedido(cur, pedido_id, usuario), demandas=_demandas_de_pedido(cur, pedido_id))
         cliente = _cliente(cur, data.clienteId, empresa, usuario)
-        cur.execute('SELECT 1 FROM "Almacen" WHERE "id" = %s', (data.almacenId,))
-        if not cur.fetchone():
-            raise HTTPException(400, "Almacen desconocido")
+        inventario.exigir_almacen_vendible(cur, data.almacenId)
 
         # Validar productos y consultar disponibilidad antes de insertar.
         pids = list({r.productoId for r in data.items} | {d.productoId for d in data.demandaNoAtendida})
@@ -409,6 +407,7 @@ def confirmar_pedido(
         if not items:
             raise HTTPException(409, "El pedido no tiene renglones; solo registra demanda no atendida")
         sv.exigir_modulo(cur, pedido["empresaId"])
+        inventario.exigir_almacen_vendible(cur, pedido["almacenId"], status_no_vendible=409)
         cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (pedido["clienteId"],))
         cliente = cur.fetchone()
         p = cartera.parametros(cur)

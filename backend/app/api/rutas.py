@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app.core.auth import get_current_user, requiere_rol
@@ -21,7 +21,9 @@ from app.core.permisos import ROLES_DE_UN_MODULO, es_de_su_vehiculo, es_repartid
 from app.core.ubicacion import sin_ubicacion
 
 from app.schemas import (
+    AgregarDespachosRutaRequest,
     MarcaParada,
+    PickingConsolidadoRequest,
     PlanRutasRequest,
     PlanRutasResponse,
     ReversarRutaRequest,
@@ -35,6 +37,7 @@ from app.schemas import (
     en_utc,
 )
 from app.services import configuracion as cfg
+from app.services import documentos_pdf
 from app.services.motorizados import actualizar_capacidad_motos
 from app.services import morocho
 from app.services import planificacion as pl
@@ -391,11 +394,26 @@ def _medianoche_utc(dia: date) -> datetime:
     return datetime.combine(dia, datetime.min.time()) - _DESFASE_CARACAS
 
 
-def _ruta_de_agenda(ruta: dict, pedidos: list[dict], avisos: list[dict], libres: list[str] | None) -> dict:
+def _ruta_de_agenda(
+    ruta: dict,
+    pedidos: list[dict],
+    avisos: list[dict],
+    libres: list[str] | None,
+    almacenes_por_id: dict[str, dict],
+    vehiculos_por_id: dict[str, dict],
+) -> dict:
+    capacidad_kg = None
+    if ruta["vehiculoId"] and ruta["vehiculoId"] in vehiculos_por_id:
+        capacidad_kg = float(vehiculos_por_id[ruta["vehiculoId"]]["capacidadKg"])
+        if ruta["vehiculoApoyoId"] and ruta["vehiculoApoyoId"] in vehiculos_por_id:
+            capacidad_kg += float(vehiculos_por_id[ruta["vehiculoApoyoId"]]["capacidadKg"])
+    alm = almacenes_por_id.get(ruta["origenId"])
     return {
         "id": ruta["id"],
         "numero": ruta["numero"],
         "estado": ruta["estado"],
+        "origenId": ruta["origenId"],
+        "origenNombre": alm["nombre"] if alm else None,
         "salidaProgramada": en_utc(ruta["salidaProgramada"]),
         "iniciadaEn": en_utc(ruta["iniciadaEn"]) if ruta["iniciadaEn"] else None,
         "completadaEn": en_utc(ruta["completadaEn"]) if ruta["completadaEn"] else None,
@@ -403,8 +421,10 @@ def _ruta_de_agenda(ruta: dict, pedidos: list[dict], avisos: list[dict], libres:
         "distanciaTotalKm": ruta["distanciaTotalKm"],
         "vehiculoId": ruta["vehiculoId"],
         "vehiculoApoyoId": ruta["vehiculoApoyoId"],
+        "empresas": sorted({p["empresa"] for p in pedidos if p.get("empresa")}),
         "pedidos": pedidos,
         "pesoKg": round(sum(p["pesoKg"] for p in pedidos), 1),
+        "capacidadKg": capacidad_kg,
         "avisos": avisos,
         "vehiculosLibres": libres,
     }
@@ -438,13 +458,13 @@ def agenda(desde: date, hasta: date):
         if rutas:
             cur.execute(
                 'SELECT d."rutaId", d."id", d."numero", d."numeroDocumento", d."tipoDocumento", d."estado", '
-                'c."codigo" AS "codigoCliente", c."nombre" AS "cliente", c."ciudad", '
+                'c."empresa"::text AS "empresa", c."codigo" AS "codigoCliente", c."nombre" AS "cliente", c."ciudad", '
                 'COALESCE(SUM(i."cantidad" * i."pesoUnitarioKg"), 0)::float AS "pesoKg" '
                 'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
                 'LEFT JOIN "DespachoItem" i ON i."despachoId" = d."id" '
                 'WHERE d."rutaId" = ANY(%s) '
                 'GROUP BY d."rutaId", d."id", d."numero", d."numeroDocumento", d."tipoDocumento", d."estado", '
-                'c."codigo", c."nombre", c."ciudad", d."ordenEnRuta" '
+                'c."empresa", c."codigo", c."nombre", c."ciudad", d."ordenEnRuta" '
                 'ORDER BY d."rutaId", d."ordenEnRuta"',
                 ([r["id"] for r in rutas],),
             )
@@ -457,9 +477,29 @@ def agenda(desde: date, hasta: date):
             f'{CONDUCTOR_DEL_VEHICULO} AS "conductor" FROM "Vehiculo" v ORDER BY v."placa"'
         )
         vehiculos = cur.fetchall()
+        almacen_ids_rutas = list({r["origenId"] for r in rutas})
+        cur.execute(
+            'SELECT "id", "nombre", "codigo", "clasificacion"::text AS "clasificacion" '
+            'FROM "Almacen" WHERE "activo" = true OR "id" = ANY(%s::text[]) ORDER BY "nombre"',
+            (almacen_ids_rutas,),
+        )
+        almacenes = cur.fetchall()
+
+    almacenes_por_id = {a["id"]: a for a in almacenes}
+    vehiculos_por_id = {v["id"]: v for v in vehiculos}
 
     def armar(lista: list[dict]) -> list[dict]:
-        return [_ruta_de_agenda(r, pedidos.get(r["id"], []), avisos.get(r["id"], []), libres.get(r["id"])) for r in lista]
+        return [
+            _ruta_de_agenda(
+                r,
+                pedidos.get(r["id"], []),
+                avisos.get(r["id"], []),
+                libres.get(r["id"]),
+                almacenes_por_id,
+                vehiculos_por_id,
+            )
+            for r in lista
+        ]
 
     return {
         "desde": desde,
@@ -467,7 +507,116 @@ def agenda(desde: date, hasta: date):
         "rutas": armar(en_rango),
         "atrasadas": armar(atrasadas),
         "vehiculos": vehiculos,
+        "almacenes": almacenes,
     }
+
+
+MAX_RUTAS_PICKING = 200
+DIAS_MAXIMOS_PICKING = 31
+
+
+@router.post("/picking/consolidado.pdf", dependencies=[Depends(requiere_rol("DESPACHOS", "APROBADOR"))])
+def descargar_picking_consolidado_pdf(data: PickingConsolidadoRequest):
+    """Genera el PDF de picking consolidado para las rutas seleccionadas o
+    filtradas por vehiculo/fecha/almacen/empresa/estado (con tope estricto)."""
+    with get_connection() as conn, conn.cursor() as cur:
+        ruta_ids = list(dict.fromkeys(data.rutaIds))
+        if len(ruta_ids) > MAX_RUTAS_PICKING:
+            raise HTTPException(
+                400, f"La seleccion supera el maximo de {MAX_RUTAS_PICKING} rutas por picking consolidado"
+            )
+        if not ruta_ids:
+            # Acotar ventana temporal obligatoria para evitar consultas/PDFs historicos sin limite
+            if data.fecha is not None:
+                desde, hasta = data.fecha, data.fecha
+            elif data.fechaDesde is not None and data.fechaHasta is not None:
+                desde, hasta = data.fechaDesde, data.fechaHasta
+            else:
+                raise HTTPException(
+                    400,
+                    f"Para generar picking por filtros debes indicar una fecha o un rango de maximo {DIAS_MAXIMOS_PICKING} dias",
+                )
+            if hasta < desde:
+                raise HTTPException(400, "La fecha hasta no puede ser anterior a la fecha desde")
+            if (hasta - desde).days > DIAS_MAXIMOS_PICKING:
+                raise HTTPException(
+                    400, f"El rango de fechas del picking consolidado no puede superar {DIAS_MAXIMOS_PICKING} dias"
+                )
+
+            condiciones = [
+                'r."estado" <> \'CANCELADA\'',
+                'r."salidaProgramada" >= %s',
+                'r."salidaProgramada" < %s',
+            ]
+            params: list = [_medianoche_utc(desde), _medianoche_utc(hasta + timedelta(days=1))]
+            if data.vehiculoId:
+                condiciones.append('%s IN (r."vehiculoId", r."vehiculoApoyoId")')
+                params.append(data.vehiculoId)
+            if data.almacenId:
+                condiciones.append('r."origenId" = %s')
+                params.append(data.almacenId)
+            if data.estado:
+                condiciones.append('r."estado" = %s')
+                params.append(data.estado)
+            if data.empresa:
+                condiciones.append(
+                    'EXISTS (SELECT 1 FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+                    'WHERE d."rutaId" = r."id" AND c."empresa" = %s)'
+                )
+                params.append(data.empresa)
+            cur.execute(
+                f'SELECT r."id" FROM "Ruta" r WHERE {" AND ".join(condiciones)} '
+                'ORDER BY r."salidaProgramada" ASC LIMIT %s',
+                tuple([*params, MAX_RUTAS_PICKING + 1]),
+            )
+            ruta_ids = [r["id"] for r in cur.fetchall()]
+            if not ruta_ids:
+                raise HTTPException(404, "No hay rutas que coincidan con los filtros seleccionados")
+            if len(ruta_ids) > MAX_RUTAS_PICKING:
+                raise HTTPException(
+                    400,
+                    f"Los filtros coinciden con mas de {MAX_RUTAS_PICKING} rutas; acota la fecha, vehiculo o almacen.",
+                )
+        pdf_bytes, filename = documentos_pdf.generar_picking_pdf(cur, ruta_ids)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{ruta_id}/picking.pdf", dependencies=[Depends(requiere_rol("DESPACHOS", "APROBADOR"))])
+def descargar_picking_ruta_pdf(ruta_id: str):
+    """PDF de picking para una sola ruta."""
+    with get_connection() as conn, conn.cursor() as cur:
+        pdf_bytes, filename = documentos_pdf.generar_picking_pdf(cur, [ruta_id])
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{ruta_id}/guia-facturas.pdf")
+def descargar_guia_facturas_pdf(
+    ruta_id: str,
+    usuario: dict = Depends(requiere_rol("DESPACHOS", "APROBADOR")),
+):
+    """PDF de Guia de Facturas / Relacion de Documentos con correlativo
+    persistente por empresa (GuiaCorrelativo / GuiaRuta)."""
+    with get_connection() as conn, conn.cursor() as cur:
+        pdf_bytes, filename, guias = documentos_pdf.generar_guia_facturas_pdf(cur, ruta_id, usuario["id"])
+        conn.commit()
+    guias_hdr = ",".join(f"{emp}:{num}" for emp, num in sorted(guias.items()))
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Guias-Numeros": guias_hdr,
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Guias-Numeros",
+        },
+    )
 
 
 class ValorAjuste(BaseModel):
@@ -627,18 +776,20 @@ def sugerir_rutas(data: PlanRutasRequest):
 
 @router.post("", response_model=Ruta, status_code=201)
 def crear_ruta(data: RutaCreate, usuario: dict = Depends(requiere_rol("DESPACHOS"))):
-    if not data.despachoIds:
+    despacho_ids = list(dict.fromkeys(data.despachoIds))
+    if not despacho_ids:
         raise HTTPException(400, "Selecciona al menos un despacho para la ruta")
 
     with get_connection() as conn, conn.cursor() as cur:
+        # Bloquear los despachos en orden deterministico para evitar asignacion concurrente a dos rutas
         cur.execute(
             'SELECT d.*, c."lat" AS "clienteLat", c."lng" AS "clienteLng" '
             'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
-            'WHERE d."id" = ANY(%s)',
-            (data.despachoIds,),
+            'WHERE d."id" = ANY(%s) ORDER BY d."id" FOR UPDATE OF d',
+            (despacho_ids,),
         )
         despachos = cur.fetchall()
-        if {d["id"] for d in despachos} != set(data.despachoIds):
+        if {d["id"] for d in despachos} != set(despacho_ids):
             raise HTTPException(404, "Alguno de los despachos no existe")
         for d in despachos:
             if d["estado"] != "APROBADO":
@@ -674,6 +825,9 @@ def crear_ruta(data: RutaCreate, usuario: dict = Depends(requiere_rol("DESPACHOS
         # Morocho: dos motos distintas y un solo cliente (ver app/services/morocho.py).
         morocho.validar_apoyo(cur, data.vehiculoId, data.vehiculoApoyoId)
         morocho.validar_un_cliente(data.vehiculoApoyoId, {d["destinoClienteId"] for d in despachos})
+        # Control estricto de peso maximo (HTTP 409)
+        peso_kg = pl.peso_total_despachos(cur, data.despachoIds)
+        pl.validar_capacidad_vehiculo(cur, data.vehiculoId, data.vehiculoApoyoId, peso_kg)
 
         numero = siguiente_numero(cur, "Ruta", "R", 4)
         ruta_id = f"ruta-{uuid.uuid4().hex[:10]}"
@@ -843,6 +997,9 @@ def programar_ruta(ruta_id: str, data: RutaProgramacion):
             if apoyo is not None:
                 cur.execute('SELECT DISTINCT "destinoClienteId" FROM "Despacho" WHERE "rutaId" = %s', (ruta_id,))
                 morocho.validar_un_cliente(apoyo, {r["destinoClienteId"] for r in cur.fetchall()})
+            # Control estricto de peso maximo al asignar o cambiar vehiculo (HTTP 409)
+            peso_kg = pl.peso_total_ruta(cur, ruta_id)
+            pl.validar_capacidad_vehiculo(cur, principal, apoyo, peso_kg)
             cur.execute(
                 'UPDATE "Ruta" SET "vehiculoId" = %s, "vehiculoApoyoId" = %s WHERE "id" = %s',
                 (principal, apoyo, ruta_id),
@@ -850,6 +1007,67 @@ def programar_ruta(ruta_id: str, data: RutaProgramacion):
             # Si ahora es una moto, se dejan listas las distancias del pago de
             # delivery (como al crear una ruta de moto).
             guardar_distancias_de_ruta(cur, ruta_id)
+        conn.commit()
+        cur.execute('SELECT * FROM "Ruta" WHERE "id" = %s', (ruta_id,))
+        return _con_detalle(cur, cur.fetchone())
+
+
+@router.post("/{ruta_id}/despachos", response_model=Ruta, dependencies=[Depends(requiere_rol("DESPACHOS"))])
+def agregar_despachos_a_ruta(ruta_id: str, data: AgregarDespachosRutaRequest):
+    """Agrega uno o mas despachos aprobados a una ruta PLANIFICADA, validando
+    estrictamente la capacidad del vehiculo asignado (HTTP 409) y recalculando
+    el trazado."""
+    nuevos_ids = list(dict.fromkeys(data.despachoIds))
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT * FROM "Ruta" WHERE "id" = %s FOR UPDATE', (ruta_id,))
+        ruta = cur.fetchone()
+        if not ruta:
+            raise HTTPException(404, "Ruta no encontrada")
+        if ruta["estado"] != "PLANIFICADA":
+            raise HTTPException(400, "Solo se pueden agregar despachos a una ruta planificada")
+
+        # Bloquear los despachos nuevos en orden deterministico (despues del lock de Ruta)
+        cur.execute(
+            'SELECT d.*, c."lat" AS "clienteLat", c."lng" AS "clienteLng" '
+            'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+            'WHERE d."id" = ANY(%s) ORDER BY d."id" FOR UPDATE OF d',
+            (nuevos_ids,),
+        )
+        nuevos = cur.fetchall()
+        if {d["id"] for d in nuevos} != set(nuevos_ids):
+            raise HTTPException(404, "Alguno de los despachos no existe")
+        for d in nuevos:
+            if d["estado"] != "APROBADO":
+                raise HTTPException(400, f'El despacho {d["numero"]} no esta aprobado')
+            if d["rutaId"] is not None:
+                raise HTTPException(400, f'El despacho {d["numero"]} ya pertenece a otra ruta')
+            if sin_ubicacion(d["clienteLat"], d["clienteLng"]):
+                raise HTTPException(
+                    400,
+                    f'El cliente del despacho {d["numero"]} no tiene una ubicacion valida '
+                    "(faltan las coordenadas o estan en 0,0)",
+                )
+
+        cur.execute(
+            'SELECT d.*, c."lat" AS "clienteLat", c."lng" AS "clienteLng" '
+            'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+            'WHERE d."rutaId" = %s ORDER BY d."ordenEnRuta"',
+            (ruta_id,),
+        )
+        existentes = cur.fetchall()
+        todos = existentes + nuevos
+
+        morocho.validar_un_cliente(ruta.get("vehiculoApoyoId"), {d["destinoClienteId"] for d in todos})
+        peso_total = pl.peso_total_despachos(cur, [d["id"] for d in todos])
+        pl.validar_capacidad_vehiculo(cur, ruta["vehiculoId"], ruta.get("vehiculoApoyoId"), peso_total)
+
+        cur.execute('SELECT * FROM "Almacen" WHERE "id" = %s', (ruta["origenId"],))
+        almacen = cur.fetchone()
+        if not almacen:
+            raise HTTPException(400, f'No existe el almacen de origen "{ruta["origenId"]}" en la base de datos.')
+
+        _calcular_y_guardar_trazado(cur, ruta_id, todos, almacen)
+        guardar_distancias_de_ruta(cur, ruta_id)
         conn.commit()
         cur.execute('SELECT * FROM "Ruta" WHERE "id" = %s', (ruta_id,))
         return _con_detalle(cur, cur.fetchone())
@@ -999,6 +1217,10 @@ def iniciar_ruta(ruta_id: str, data: MarcaParada | None = None, usuario: dict = 
         if not ruta["vehiculoId"]:
             raise HTTPException(400, "La ruta no tiene vehiculo asignado: hay que asignarle uno antes de salir")
 
+        # Control estricto de peso maximo antes de iniciar viaje (HTTP 409)
+        peso_kg = pl.peso_total_ruta(cur, ruta_id)
+        pl.validar_capacidad_vehiculo(cur, ruta["vehiculoId"], ruta.get("vehiculoApoyoId"), peso_kg)
+
         es_moto = _es_moto(cur, ruta["vehiculoId"])
         if not es_moto:
             propios = [v for v in (ruta["vehiculoId"], ruta["vehiculoApoyoId"]) if v]
@@ -1080,6 +1302,10 @@ def salir_paradas(
                     raise HTTPException(400, f"El despacho {d['numero']} ya salio en una tanda previa")
                 else:
                     raise HTTPException(400, f"El despacho {d['numero']} no esta pendiente de salir (estado: {d['estado']})")
+
+        # Control estricto de peso maximo para la tanda seleccionada (HTTP 409)
+        peso_tanda = pl.peso_total_despachos(cur, ids)
+        pl.validar_capacidad_vehiculo(cur, ruta["vehiculoId"], ruta.get("vehiculoApoyoId"), peso_tanda)
 
         tanda_id = f"tanda-{uuid.uuid4().hex[:8]}"
         instante = _instante_marca(data)

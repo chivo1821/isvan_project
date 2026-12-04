@@ -16,13 +16,14 @@ from decimal import Decimal, InvalidOperation
 
 import openpyxl
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.db import get_connection
 from app.core.fechas import ahora_utc, hoy_caracas
 from app.core.permisos import requiere_permiso
 from app.schemas import en_utc
-from app.services import bitacora, costos_inventario, empresas
+from app.services import bitacora, costos_inventario, empresas, reportes_export
 
 router = APIRouter(prefix="/catalogo", tags=["catalogo"])
 
@@ -472,6 +473,20 @@ def comparativa_listas(empresaId: str, usuario: dict = Depends(requiere_permiso(
     return {"listas": listas, "productos": filas}
 
 
+@router.get("/listas/comparativa/excel")
+def comparativa_listas_excel(empresaId: str, usuario: dict = Depends(requiere_permiso("catalogo.ver"))):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa = empresas.exigir(cur, usuario, empresaId)
+    datos_comp = comparativa_listas(empresaId, usuario)
+    archivo = reportes_export.comparativa_listas_excel(empresa, datos_comp["listas"], datos_comp["productos"])
+    nombre = f"comparativa_precios_{empresa['codigo']}.xlsx"
+    return StreamingResponse(
+        archivo,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nombre}"'},
+    )
+
+
 @router.post("/listas", status_code=201)
 def crear_lista(empresaId: str, data: ListaDatos, usuario: dict = Depends(requiere_permiso("precios.editar"))):
     base_costo = data.baseCostoPorDefecto.strip().upper()
@@ -573,6 +588,49 @@ def precios_de_lista(lista_id: str, usuario: dict = Depends(requiere_permiso("ca
             costos_inventario.enriquecer_precio_producto(_producto_json(f), f, lista)
             for f in cur.fetchall()
         ]
+
+
+def _items_lista_para_export(cur, usuario: dict, lista_id: str) -> tuple[dict, dict, list[dict]]:
+    lista = _lista(cur, usuario, lista_id)
+    empresa = empresas.exigir(cur, usuario, lista["empresaId"])
+    cur.execute(
+        f'SELECT {_PRODUCTO}, i."precioCajaUsd", i."margenPct", i."baseCostoUsada", i."precioFijo" '
+        'FROM "Producto" p '
+        'LEFT JOIN "ListaPrecioItem" i ON i."productoId" = p."id" AND i."listaId" = %s '
+        'WHERE p."empresaId" = %s AND p."activo" ORDER BY p."grupo", p."nombre"',
+        (lista_id, lista["empresaId"]),
+    )
+    items = [
+        costos_inventario.enriquecer_precio_producto(_producto_json(f), f, lista)
+        for f in cur.fetchall()
+    ]
+    return empresa, lista, items
+
+
+@router.get("/listas/{lista_id}/precios/excel")
+def precios_de_lista_excel(lista_id: str, usuario: dict = Depends(requiere_permiso("catalogo.ver"))):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa, lista, items = _items_lista_para_export(cur, usuario, lista_id)
+    archivo = reportes_export.lista_precios_excel(empresa, lista, items)
+    nombre = f"lista_precios_{empresa['codigo']}_{lista['codigo']}.xlsx"
+    return StreamingResponse(
+        archivo,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nombre}"'},
+    )
+
+
+@router.get("/listas/{lista_id}/precios/pdf")
+def precios_de_lista_pdf(lista_id: str, usuario: dict = Depends(requiere_permiso("catalogo.ver"))):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa, lista, items = _items_lista_para_export(cur, usuario, lista_id)
+    archivo = reportes_export.lista_precios_comercial_pdf(empresa, lista, items)
+    nombre = f"lista_precios_{empresa['codigo']}_{lista['codigo']}.pdf"
+    return StreamingResponse(
+        archivo,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{nombre}"'},
+    )
 
 
 def _guardar_precios(

@@ -25,12 +25,14 @@ from datetime import date
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, Field
 
 from app.core.auth import requiere_rol
-from app.core.db import get_connection
+from app.core.db import con_organizacion, get_connection
 from app.core.fechas import ahora_utc
 from app.core.ubicacion import fuera_de_venezuela, sin_ubicacion
 from app.schemas import GuardarFeriadosRequest, GuardarMetasRequest, en_utc
+from app.services import bitacora
 from app.services import cartera
 from app.services import censo_clientes
 from app.services import costo_historico
@@ -155,11 +157,12 @@ def construir_opciones(cur, empresa: str, rutas_permitidas: list[str] | None = N
 
 
 @router.get("/tablero")
-def tablero(f: iv.Filtros = Depends(_filtros)):
+def tablero(f: iv.Filtros = Depends(_filtros), usuario: dict = Depends(requiere_rol("ADMIN"))):
     """Todo lo que muestra la pagina de indicadores, en una sola llamada y
     con una sola conexion: en Vercel cada request es una invocacion aparte
     de la funcion, y la pagina necesita una docena de consultas."""
     with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, usuario.get("organizacionId") or "org-principal")
         return armar_tablero(cur, f)
 
 
@@ -187,10 +190,11 @@ def armar_tablero(cur, f: iv.Filtros, con_brechas: bool = True) -> dict:
 
 
 @router.get("/resumen")
-def resumen(f: iv.Filtros = Depends(_filtros)):
+def resumen(f: iv.Filtros = Depends(_filtros), usuario: dict = Depends(requiere_rol("ADMIN"))):
     """Solo los indicadores del periodo y su comparacion, sin el resto del
     tablero: es lo que muestra el dashboard de Inicio."""
     with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, usuario.get("organizacionId") or "org-principal")
         return _resumen(cur, f)
 
 
@@ -1190,3 +1194,418 @@ def aplicar_lista_precios(
         "nuevos": len(cambios["nuevos"]),
         "sinCambio": cambios["sinCambio"],
     }
+
+
+# ---------- Devoluciones de venta: catalogo y clasificacion ----------
+
+
+class AreaImputableCreate(BaseModel):
+    codigo: str = Field(min_length=1, max_length=40)
+    nombre: str = Field(min_length=1, max_length=100)
+    orden: int = 0
+    activa: bool = True
+
+
+class AreaImputableUpdate(BaseModel):
+    codigo: str | None = Field(default=None, min_length=1, max_length=40)
+    nombre: str | None = Field(default=None, min_length=1, max_length=100)
+    orden: int | None = None
+    activa: bool | None = None
+
+
+class MotivoDevolucionCreate(BaseModel):
+    areaImputableId: str = Field(min_length=1)
+    nombre: str = Field(min_length=1, max_length=160)
+    activo: bool = True
+
+
+class MotivoDevolucionUpdate(BaseModel):
+    areaImputableId: str | None = Field(default=None, min_length=1)
+    nombre: str | None = Field(default=None, min_length=1, max_length=160)
+    activo: bool | None = None
+
+
+class DocumentoDevolucionRef(BaseModel):
+    empresa: str
+    codTipoDoc: str = Field(min_length=1, max_length=20)
+    numDoc: str = Field(min_length=1, max_length=60)
+
+
+class ClasificarDevolucionesRequest(BaseModel):
+    documentos: list[DocumentoDevolucionRef] = Field(min_length=1, max_length=500)
+    areaImputableId: str = Field(min_length=1)
+    motivoId: str = Field(min_length=1)
+    observacion: str | None = Field(default=None, max_length=500)
+
+
+def _org_id(usuario: dict) -> str:
+    return usuario.get("organizacionId") or "org-principal"
+
+
+@router.get("/devoluciones/catalogo")
+def catalogo_devoluciones(
+    incluir_inactivos: bool = Query(default=False),
+    usuario: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Areas imputables con sus motivos de devolucion de venta."""
+    org_id = _org_id(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        filtro_area = "" if incluir_inactivos else 'WHERE "activa" = true'
+        cur.execute(
+            'SELECT "id", "codigo", "nombre", "activa", "orden" '
+            f'FROM "AreaImputable" {filtro_area} '
+            'ORDER BY "orden" ASC, "nombre" ASC'
+        )
+        areas = cur.fetchall()
+        filtro_motivo = "" if incluir_inactivos else 'WHERE "activo" = true'
+        cur.execute(
+            'SELECT "id", "areaImputableId", "nombre", "activo" '
+            f'FROM "MotivoDevolucionVenta" {filtro_motivo} '
+            'ORDER BY "nombre" ASC'
+        )
+        motivos_por_area: dict[str, list[dict]] = {}
+        for m in cur.fetchall():
+            motivos_por_area.setdefault(m["areaImputableId"], []).append(m)
+        for a in areas:
+            a["motivos"] = motivos_por_area.get(a["id"], [])
+    return {"areas": areas}
+
+
+@router.post("/devoluciones/areas", status_code=201)
+def crear_area_imputable(body: AreaImputableCreate, usuario: dict = Depends(requiere_rol("ADMIN"))):
+    org_id = _org_id(usuario)
+    codigo = body.codigo.strip().upper()
+    nombre = body.nombre.strip()
+    if not codigo or not nombre:
+        raise HTTPException(400, "codigo y nombre son obligatorios")
+    area_id = f"area-{uuid.uuid4().hex[:10]}"
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        cur.execute('SELECT "id" FROM "AreaImputable" WHERE "codigo" = %s', (codigo,))
+        if cur.fetchone():
+            raise HTTPException(409, f"Ya existe un area con codigo {codigo}")
+        cur.execute(
+            'INSERT INTO "AreaImputable" ("id", "organizacionId", "codigo", "nombre", "activa", "orden") '
+            'VALUES (%s, %s, %s, %s, %s, %s) '
+            'RETURNING "id", "codigo", "nombre", "activa", "orden"',
+            (area_id, org_id, codigo, nombre, body.activa, body.orden),
+        )
+        creada = cur.fetchone()
+        bitacora.registrar(cur, usuario["id"], "AreaImputable", area_id, "crear", None, creada, org_id)
+        conn.commit()
+    return creada
+
+
+@router.put("/devoluciones/areas/{area_id}")
+def actualizar_area_imputable(area_id: str, body: AreaImputableUpdate, usuario: dict = Depends(requiere_rol("ADMIN"))):
+    org_id = _org_id(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        cur.execute(
+            'SELECT "id", "codigo", "nombre", "activa", "orden" FROM "AreaImputable" WHERE "id" = %s',
+            (area_id,),
+        )
+        antes = cur.fetchone()
+        if not antes:
+            raise HTTPException(404, "Area imputable no encontrada")
+        codigo = body.codigo.strip().upper() if body.codigo is not None else antes["codigo"]
+        nombre = body.nombre.strip() if body.nombre is not None else antes["nombre"]
+        if not codigo or not nombre:
+            raise HTTPException(400, "codigo y nombre no pueden quedar vacios")
+        if codigo != antes["codigo"]:
+            cur.execute('SELECT "id" FROM "AreaImputable" WHERE "codigo" = %s AND "id" <> %s', (codigo, area_id))
+            if cur.fetchone():
+                raise HTTPException(409, f"Ya existe un area con codigo {codigo}")
+        activa = body.activa if body.activa is not None else antes["activa"]
+        orden = body.orden if body.orden is not None else antes["orden"]
+        cur.execute(
+            'UPDATE "AreaImputable" SET "codigo" = %s, "nombre" = %s, "activa" = %s, "orden" = %s '
+            'WHERE "id" = %s RETURNING "id", "codigo", "nombre", "activa", "orden"',
+            (codigo, nombre, activa, orden, area_id),
+        )
+        despues = cur.fetchone()
+        bitacora.registrar(cur, usuario["id"], "AreaImputable", area_id, "editar", antes, despues, org_id)
+        conn.commit()
+    return despues
+
+
+@router.post("/devoluciones/motivos", status_code=201)
+def crear_motivo_devolucion(body: MotivoDevolucionCreate, usuario: dict = Depends(requiere_rol("ADMIN"))):
+    org_id = _org_id(usuario)
+    nombre = body.nombre.strip()
+    if not nombre:
+        raise HTTPException(400, "nombre es obligatorio")
+    motivo_id = f"mot-{uuid.uuid4().hex[:10]}"
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        cur.execute('SELECT "id" FROM "AreaImputable" WHERE "id" = %s', (body.areaImputableId,))
+        if not cur.fetchone():
+            raise HTTPException(404, "Area imputable no encontrada")
+        cur.execute(
+            'SELECT "id" FROM "MotivoDevolucionVenta" WHERE "areaImputableId" = %s AND "nombre" = %s',
+            (body.areaImputableId, nombre),
+        )
+        if cur.fetchone():
+            raise HTTPException(409, f"Ya existe el motivo '{nombre}' en esa area")
+        cur.execute(
+            'INSERT INTO "MotivoDevolucionVenta" ("id", "organizacionId", "areaImputableId", "nombre", "activo") '
+            'VALUES (%s, %s, %s, %s, %s) '
+            'RETURNING "id", "areaImputableId", "nombre", "activo"',
+            (motivo_id, org_id, body.areaImputableId, nombre, body.activo),
+        )
+        creado = cur.fetchone()
+        bitacora.registrar(cur, usuario["id"], "MotivoDevolucionVenta", motivo_id, "crear", None, creado, org_id)
+        conn.commit()
+    return creado
+
+
+@router.put("/devoluciones/motivos/{motivo_id}")
+def actualizar_motivo_devolucion(
+    motivo_id: str,
+    body: MotivoDevolucionUpdate,
+    usuario: dict = Depends(requiere_rol("ADMIN")),
+):
+    org_id = _org_id(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        cur.execute(
+            'SELECT "id", "areaImputableId", "nombre", "activo" FROM "MotivoDevolucionVenta" WHERE "id" = %s',
+            (motivo_id,),
+        )
+        antes = cur.fetchone()
+        if not antes:
+            raise HTTPException(404, "Motivo no encontrado")
+        area_id = body.areaImputableId if body.areaImputableId is not None else antes["areaImputableId"]
+        if area_id != antes["areaImputableId"]:
+            cur.execute('SELECT "id" FROM "AreaImputable" WHERE "id" = %s', (area_id,))
+            if not cur.fetchone():
+                raise HTTPException(404, "Area imputable no encontrada")
+        nombre = body.nombre.strip() if body.nombre is not None else antes["nombre"]
+        if not nombre:
+            raise HTTPException(400, "nombre no puede quedar vacio")
+        if (area_id, nombre) != (antes["areaImputableId"], antes["nombre"]):
+            cur.execute(
+                'SELECT "id" FROM "MotivoDevolucionVenta" WHERE "areaImputableId" = %s AND "nombre" = %s AND "id" <> %s',
+                (area_id, nombre, motivo_id),
+            )
+            if cur.fetchone():
+                raise HTTPException(409, f"Ya existe el motivo '{nombre}' en esa area")
+        activo = body.activo if body.activo is not None else antes["activo"]
+        cur.execute(
+            'UPDATE "MotivoDevolucionVenta" SET "areaImputableId" = %s, "nombre" = %s, "activo" = %s '
+            'WHERE "id" = %s RETURNING "id", "areaImputableId", "nombre", "activo"',
+            (area_id, nombre, activo, motivo_id),
+        )
+        despues = cur.fetchone()
+        bitacora.registrar(cur, usuario["id"], "MotivoDevolucionVenta", motivo_id, "editar", antes, despues, org_id)
+        conn.commit()
+    return despues
+
+
+@router.get("/devoluciones/pendientes")
+def devoluciones_pendientes(
+    empresa: str,
+    desde: date,
+    hasta: date,
+    estado: str = Query(default="PENDIENTE"),
+    usuario: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Lista agregada de documentos de devolucion fiscal (Venta tipoMovimiento='DEVOLUCION')."""
+    _validar_empresa(empresa)
+    if desde > hasta:
+        raise HTTPException(400, "La fecha desde no puede ser posterior a la fecha hasta")
+    if (hasta - desde).days > 366:
+        raise HTTPException(400, "El rango maximo permitido es de 366 dias")
+    if estado not in ("PENDIENTE", "CLASIFICADA", "TODAS"):
+        raise HTTPException(400, "estado debe ser PENDIENTE, CLASIFICADA o TODAS")
+
+    org_id = _org_id(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        cur.execute(
+            """
+            WITH docs AS (
+                SELECT
+                    v."empresa",
+                    v."codTipoDoc",
+                    v."numDoc",
+                    MAX(v."fecha") AS "fecha",
+                    MAX(v."codigoCliente") AS "clienteCodigo",
+                    MAX(vc."nombre") AS "clienteNombre",
+                    MAX(vc."ruta") AS "ruta",
+                    ABS(COALESCE(SUM(v."cajas"), 0)) AS "cajas",
+                    COALESCE(-SUM(v."montoUsd"), 0) AS "montoUsd",
+                    COALESCE(-SUM(v."montoBs"), 0) AS "montoBs",
+                    cdv."id" AS "clasificacionId",
+                    cdv."areaImputableId",
+                    ai."codigo" AS "areaCodigo",
+                    ai."nombre" AS "areaNombre",
+                    cdv."motivoId",
+                    m."nombre" AS "motivoNombre",
+                    cdv."observacion",
+                    cdv."clasificadoEn",
+                    u."nombre" AS "clasificadoPor"
+                FROM "Venta" v
+                JOIN "VentaCarga" c ON c."id" = v."cargaId" AND c."estado" = 'CONFIRMADA'
+                LEFT JOIN "VentaCliente" vc ON vc."empresa" = v."empresa" AND vc."codigo" = v."codigoCliente"
+                LEFT JOIN "ClasificacionDevolucionVenta" cdv
+                       ON cdv."empresa" = v."empresa"
+                      AND cdv."codTipoDoc" = v."codTipoDoc"
+                      AND cdv."numDoc" = v."numDoc"
+                LEFT JOIN "AreaImputable" ai ON ai."id" = cdv."areaImputableId"
+                LEFT JOIN "MotivoDevolucionVenta" m ON m."id" = cdv."motivoId"
+                LEFT JOIN "Usuario" u ON u."id" = cdv."clasificadoPorId"
+                WHERE v."empresa" = %(empresa)s
+                  AND v."reemplazadaPorCargaId" IS NULL
+                  AND v."tipoMovimiento" = 'DEVOLUCION'
+                  AND v."fecha" BETWEEN %(desde)s AND %(hasta)s
+                GROUP BY v."empresa", v."codTipoDoc", v."numDoc",
+                         cdv."id", cdv."areaImputableId", ai."codigo", ai."nombre",
+                         cdv."motivoId", m."nombre", cdv."observacion", cdv."clasificadoEn", u."nombre"
+            ),
+            resumen AS (
+                SELECT COUNT(*) FILTER (WHERE "clasificacionId" IS NULL) AS "pendientesCount",
+                       COUNT(*) AS "totalCount"
+                FROM docs
+            ),
+            filtrados AS (
+                SELECT * FROM docs
+                WHERE (%(estado)s = 'TODAS'
+                       OR (%(estado)s = 'PENDIENTE' AND "clasificacionId" IS NULL)
+                       OR (%(estado)s = 'CLASIFICADA' AND "clasificacionId" IS NOT NULL))
+                ORDER BY "fecha" DESC, "numDoc" DESC
+                LIMIT 500
+            )
+            SELECT r."pendientesCount", r."totalCount",
+                   COALESCE(
+                       (SELECT json_agg(row_to_json(f.*) ORDER BY f."fecha" DESC, f."numDoc" DESC) FROM filtrados f),
+                       '[]'::json
+                   ) AS "documentos"
+            FROM resumen r
+            """,
+            {"empresa": empresa, "desde": desde, "hasta": hasta, "estado": estado},
+        )
+        fila = cur.fetchone()
+    docs = fila["documentos"] if fila else []
+    for d in docs:
+        d["cajas"] = float(d["cajas"] or 0)
+        d["montoUsd"] = float(d["montoUsd"] or 0)
+        d["montoBs"] = float(d["montoBs"] or 0)
+    return {
+        "pendientesCount": int(fila["pendientesCount"] or 0) if fila else 0,
+        "totalCount": int(fila["totalCount"] or 0) if fila else 0,
+        "documentos": docs,
+    }
+
+
+@router.put("/devoluciones/clasificar")
+def clasificar_devoluciones(body: ClasificarDevolucionesRequest, usuario: dict = Depends(requiere_rol("ADMIN"))):
+    """Clasifica uno o varios documentos de devolucion de venta con area y motivo en un solo lote."""
+    import json
+
+    vistos: set[tuple[str, str, str]] = set()
+    unicos: list[tuple[str, str, str]] = []
+    for doc in body.documentos:
+        _validar_empresa(doc.empresa)
+        clave = (doc.empresa, doc.codTipoDoc.strip(), doc.numDoc.strip())
+        if not clave[1] or not clave[2]:
+            raise HTTPException(400, "codTipoDoc y numDoc son obligatorios")
+        if clave not in vistos:
+            vistos.add(clave)
+            unicos.append(clave)
+
+    org_id = _org_id(usuario)
+    obs = body.observacion.strip() if body.observacion else None
+
+    with get_connection() as conn, conn.cursor() as cur:
+        con_organizacion(cur, org_id)
+        cur.execute('SELECT "id", "nombre" FROM "AreaImputable" WHERE "id" = %s', (body.areaImputableId,))
+        if not cur.fetchone():
+            raise HTTPException(404, "Area imputable no encontrada")
+        cur.execute(
+            'SELECT "id", "areaImputableId", "nombre" FROM "MotivoDevolucionVenta" WHERE "id" = %s',
+            (body.motivoId,),
+        )
+        motivo = cur.fetchone()
+        if not motivo:
+            raise HTTPException(404, "Motivo de devolucion no encontrado")
+        if motivo["areaImputableId"] != body.areaImputableId:
+            raise HTTPException(400, "El motivo seleccionado no pertenece al area imputable indicada")
+
+        ids = [f"cdev-{uuid.uuid4().hex[:10]}" for _ in unicos]
+        empresas_lote = [c[0] for c in unicos]
+        tipos_lote = [c[1] for c in unicos]
+        nums_lote = [c[2] for c in unicos]
+
+        cur.execute(
+            """
+            WITH entrada AS (
+                SELECT *
+                FROM unnest(
+                    %(ids)s::text[],
+                    %(empresas)s::"Empresa"[],
+                    %(tipos)s::text[],
+                    %(nums)s::text[]
+                ) AS t("id", "empresa", "codTipoDoc", "numDoc")
+            ),
+            validos AS (
+                SELECT DISTINCT e."id", e."empresa", e."codTipoDoc", e."numDoc"
+                FROM entrada e
+                WHERE EXISTS (
+                    SELECT 1
+                    FROM "Venta" v
+                    JOIN "VentaCarga" c ON c."id" = v."cargaId" AND c."estado" = 'CONFIRMADA'
+                    WHERE v."empresa" = e."empresa"
+                      AND v."codTipoDoc" = e."codTipoDoc"
+                      AND v."numDoc" = e."numDoc"
+                      AND v."tipoMovimiento" = 'DEVOLUCION'
+                      AND v."reemplazadaPorCargaId" IS NULL
+                )
+            )
+            INSERT INTO "ClasificacionDevolucionVenta" (
+                "id", "organizacionId", "empresa", "codTipoDoc", "numDoc",
+                "areaImputableId", "motivoId", "observacion", "clasificadoPorId", "clasificadoEn"
+            )
+            SELECT v."id", %(org_id)s, v."empresa", v."codTipoDoc", v."numDoc",
+                   %(area_id)s, %(motivo_id)s, %(obs)s, %(usuario_id)s, now()
+            FROM validos v
+            ON CONFLICT ("empresa", "codTipoDoc", "numDoc") DO UPDATE SET
+                "areaImputableId" = EXCLUDED."areaImputableId",
+                "motivoId" = EXCLUDED."motivoId",
+                "observacion" = EXCLUDED."observacion",
+                "clasificadoPorId" = EXCLUDED."clasificadoPorId",
+                "clasificadoEn" = now()
+            RETURNING "id", "empresa", "codTipoDoc", "numDoc", "areaImputableId", "motivoId", "observacion"
+            """,
+            {
+                "ids": ids,
+                "empresas": empresas_lote,
+                "tipos": tipos_lote,
+                "nums": nums_lote,
+                "org_id": org_id,
+                "area_id": body.areaImputableId,
+                "motivo_id": body.motivoId,
+                "obs": obs,
+                "usuario_id": usuario["id"],
+            },
+        )
+        guardadas = cur.fetchall()
+        if len(guardadas) != len(unicos):
+            raise HTTPException(400, "Uno o mas documentos no existen como devolucion de venta confirmada")
+
+        entidad_ids = [f"{g['empresa']}:{g['codTipoDoc']}:{g['numDoc']}" for g in guardadas]
+        despues_jsons = [json.dumps(g) for g in guardadas]
+        cur.execute(
+            'INSERT INTO "Bitacora" ("organizacionId", "usuarioId", "entidad", "entidadId", "accion", "antes", "despues") '
+            "SELECT %(org_id)s, %(usuario_id)s, 'ClasificacionDevolucionVenta', e_id, 'clasificar', NULL, d::jsonb "
+            "FROM unnest(%(entidad_ids)s::text[], %(despues_jsons)s::text[]) AS t(e_id, d)",
+            {
+                "org_id": org_id,
+                "usuario_id": usuario["id"],
+                "entidad_ids": entidad_ids,
+                "despues_jsons": despues_jsons,
+            },
+        )
+        conn.commit()
+    return {"clasificados": len(guardadas)}

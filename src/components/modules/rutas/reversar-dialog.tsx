@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { notificarDevolucionesActualizadas } from "@/lib/planificacion";
 import { cn } from "@/lib/utils";
 
 /** Igual que la API (MOTIVO_MINIMO en backend/app/services/reversos.py). */
@@ -63,6 +64,7 @@ export function ReversarDialog({
     setEnviando(true);
     try {
       const respuesta = await apiPost(endpoint, { motivo });
+      notificarDevolucionesActualizadas();
       toast.success(exito.titulo, { description: exito.descripcion });
       setOpen(false);
       if (onHecho) onHecho(respuesta);

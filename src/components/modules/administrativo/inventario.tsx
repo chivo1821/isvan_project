@@ -5,11 +5,13 @@ import { useRouter } from "next/navigation";
 import {
   BoxesIcon,
   CalculatorIcon,
+  DownloadIcon,
   FileSpreadsheetIcon,
   PlusIcon,
   ScaleIcon,
   TruckIcon,
   UploadIcon,
+  WarehouseIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { StatusBadge } from "@/components/shared/status-badge";
@@ -17,19 +19,19 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiPost, apiPostForm, mensajeDeError } from "@/lib/api-client";
+import { API_URL, apiPost, apiPostForm, mensajeDeError } from "@/lib/api-client";
 import { formatDate, formatDateTime, formatNumero } from "@/lib/constants";
-import type { Ajuste, Existencia, Producto } from "@/lib/administrativo";
+import type { Ajuste, Almacen, Existencia, Producto } from "@/lib/administrativo";
 import { ESTADO_TEXTO, ESTADO_TONO } from "./comunes";
 import { LibroArt177 } from "./inventario-art177";
+import { ClasificacionAlmacenBadge, DepositosPanel } from "./inventario-depositos";
 import { EntradasYRetiros } from "./inventario-entradas";
 import { ExistenciasCostosTabla } from "./inventario-existencias";
 import { InventarioKpis } from "./inventario-kpis";
 import { CostoPresupuestarioPanel } from "./inventario-presupuestario";
-
-type Almacen = { id: string; nombre: string };
 
 // Re-exportamos los subcomponentes nuevos para conveniencia
 export { InventarioKpis } from "./inventario-kpis";
@@ -39,6 +41,9 @@ export { CostoPresupuestarioDialog } from "./inventario-costo-dialog";
 export { EntradasYRetiros } from "./inventario-entradas";
 export { CostoPresupuestarioPanel } from "./inventario-presupuestario";
 export { LibroArt177 } from "./inventario-art177";
+export { DepositosPanel } from "./inventario-depositos";
+
+const TODOS_DEPOSITOS = "__TODOS__";
 
 export function InventarioModulo({
   empresaId,
@@ -53,10 +58,53 @@ export function InventarioModulo({
   almacenes: Almacen[];
   productos: Producto[];
 }) {
+  const [depositoFiltro, setDepositoFiltro] = useState<string>(TODOS_DEPOSITOS);
+  const [descargando, setDescargando] = useState<"existencias" | "kardex" | null>(null);
+
+  const almacenesActivos = almacenes.filter((a) => a.activo);
+  const existenciasFiltradas =
+    depositoFiltro === TODOS_DEPOSITOS
+      ? existencias
+      : existencias.filter((e) => e.almacenId === depositoFiltro);
+  const depositoSeleccionado =
+    depositoFiltro === TODOS_DEPOSITOS ? null : almacenes.find((a) => a.id === depositoFiltro) ?? null;
+
+  async function descargarExcel(tipo: "existencias" | "kardex") {
+    setDescargando(tipo);
+    try {
+      const qs = new URLSearchParams({ empresaId });
+      if (depositoFiltro !== TODOS_DEPOSITOS) {
+        qs.set("almacenId", depositoFiltro);
+      }
+      const ruta =
+        tipo === "existencias"
+          ? `/inventario/existencias/excel?${qs.toString()}`
+          : `/inventario/kardex/excel?${qs.toString()}`;
+      const res = await fetch(`${API_URL}${ruta}`, { credentials: "include" });
+      if (!res.ok) throw new Error("No se pudo generar el archivo Excel");
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = tipo === "existencias" ? `existencias_${empresaId}.xlsx` : `kardex_${empresaId}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      toast.success(tipo === "existencias" ? "Existencias exportadas a Excel" : "Kárdex exportado a Excel");
+    } catch (err) {
+      toast.error("Error al exportar", {
+        description: mensajeDeError(err, "No se pudo descargar el reporte"),
+      });
+    } finally {
+      setDescargando(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
       {/* 1. KPIs superiores */}
-      <InventarioKpis existencias={existencias} />
+      <InventarioKpis existencias={existenciasFiltradas} />
 
       {/* 2. Pestañas responsivas con scroll horizontal suave sin desbordamiento */}
       <Tabs defaultValue="existencias" className="space-y-4">
@@ -82,19 +130,73 @@ export function InventarioModulo({
                 </span>
               )}
             </TabsTrigger>
+            <TabsTrigger value="depositos" className="flex items-center gap-1.5 px-3 text-xs sm:text-sm">
+              <WarehouseIcon className="size-3.5" /> Depósitos
+            </TabsTrigger>
           </TabsList>
         </div>
 
         {/* Contenido Pestaña 1: Existencias y Costos */}
         <TabsContent value="existencias" className="space-y-4 focus-visible:outline-none">
-          <ExistenciasCostosTabla existencias={existencias} almacenes={almacenes} />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Label htmlFor="filtro-deposito" className="text-xs text-muted-foreground">
+                Depósito:
+              </Label>
+              <Select value={depositoFiltro} onValueChange={setDepositoFiltro}>
+                <SelectTrigger id="filtro-deposito" className="h-8 w-56 text-xs">
+                  <SelectValue placeholder="Todos los depósitos" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={TODOS_DEPOSITOS}>Todos los depósitos</SelectItem>
+                  {almacenes.map((a) => (
+                    <SelectItem key={a.id} value={a.id}>
+                      {a.nombre} ({a.clasificacion})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {depositoSeleccionado && (
+                <>
+                  <ClasificacionAlmacenBadge clasificacion={depositoSeleccionado.clasificacion} />
+                  {!depositoSeleccionado.permiteVenta && (
+                    <span className="text-xs text-amber-600 dark:text-amber-400">No vendible</span>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1.5 text-xs"
+                disabled={descargando !== null}
+                onClick={() => descargarExcel("existencias")}
+              >
+                <DownloadIcon className="size-3.5" />
+                {descargando === "existencias" ? "Exportando..." : "Existencias Excel"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-8 gap-1.5 text-xs"
+                disabled={descargando !== null}
+                onClick={() => descargarExcel("kardex")}
+              >
+                <FileSpreadsheetIcon className="size-3.5" />
+                {descargando === "kardex" ? "Exportando..." : "Kárdex Excel"}
+              </Button>
+            </div>
+          </div>
+          <ExistenciasCostosTabla existencias={existenciasFiltradas} almacenes={almacenes} />
         </TabsContent>
 
         {/* Contenido Pestaña 2: Entradas y Retiros */}
         <TabsContent value="entradas" className="space-y-4 focus-visible:outline-none">
           <EntradasYRetiros
             empresaId={empresaId}
-            almacenes={almacenes}
+            almacenes={almacenesActivos}
             existencias={existencias}
             productos={productos}
           />
@@ -119,9 +221,14 @@ export function InventarioModulo({
                 Mermas, roturas y correcciones físicas. Requieren aprobación por un usuario distinto.
               </p>
             </div>
-            <NuevoAjuste empresaId={empresaId} almacenes={almacenes} existencias={existencias} />
+            <NuevoAjuste empresaId={empresaId} almacenes={almacenesActivos} existencias={existencias} />
           </div>
           <AjustesTabla ajustes={ajustes} existencias={existencias} />
+        </TabsContent>
+
+        {/* Contenido Pestaña 6: Depósitos */}
+        <TabsContent value="depositos" className="space-y-4 focus-visible:outline-none">
+          <DepositosPanel almacenes={almacenes} />
         </TabsContent>
       </Tabs>
     </div>

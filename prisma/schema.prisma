@@ -412,6 +412,8 @@ model DespachoItem {
   cantidad           Int
   pesoUnitarioKg     Float
   requiereFrio       Boolean  @default(true)
+
+  @@index([despachoId])
 }
 
 // Auditoria de la aprobacion/rechazo del despacho.

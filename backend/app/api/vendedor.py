@@ -572,6 +572,7 @@ def catalogo_version(
     """Huella ligera del catalogo/stock para sondeo movil cada 20s."""
     with get_connection() as conn, conn.cursor() as cur:
         empresas.exigir(cur, usuario, empresaId)
+        inventario.exigir_almacen_vendible(cur, almacenId)
         cur.execute(
             'SELECT COUNT(*) AS "exCount", COALESCE(SUM(e."cajas"), 0) AS "exCajas" '
             'FROM "Existencia" e JOIN "Producto" p ON p."id" = e."productoId" '
@@ -610,13 +611,11 @@ def catalogo_vendedor(
         empresa = empresas.exigir(cur, usuario, empresaId)
 
         if almacenId:
-            cur.execute('SELECT "id", "nombre" FROM "Almacen" WHERE "id" = %s', (almacenId,))
-            almacen = cur.fetchone()
-            if not almacen:
-                raise HTTPException(400, "Almacen desconocido")
+            almacen = inventario.exigir_almacen_vendible(cur, almacenId)
         else:
             cur.execute(
                 'SELECT "id", "nombre" FROM "Almacen" '
+                'WHERE "activo" = true AND "permiteVenta" = true '
                 'ORDER BY CASE WHEN "id" = \'alm-catia\' THEN 0 ELSE 1 END, "id" LIMIT 1'
             )
             almacen = cur.fetchone()

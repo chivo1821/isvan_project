@@ -182,6 +182,31 @@ export type DocumentoDetalle = DocumentoResumen & {
   afectado: { id: string; tipo: TipoDocumento; numero: string | null } | null;
 };
 
+export type ClasificacionAlmacen = "VENTA" | "DEVOLUCIONES" | "DANADOS" | "CUARENTENA" | "TRANSITO";
+
+export type Almacen = {
+  id: string;
+  nombre: string;
+  tipo: string;
+  direccion: string;
+  ciudad: string;
+  lat: number;
+  lng: number;
+  esFrigorifico: boolean;
+  clasificacion: ClasificacionAlmacen;
+  permiteVenta: boolean;
+  codigo: string | null;
+  activo: boolean;
+};
+
+export const CLASIFICACION_ALMACEN: Record<ClasificacionAlmacen, string> = {
+  VENTA: "Venta",
+  DEVOLUCIONES: "Devoluciones",
+  DANADOS: "Dañados",
+  CUARENTENA: "Cuarentena",
+  TRANSITO: "Tránsito",
+};
+
 export type Existencia = {
   productoId: string;
   codigo: number;
@@ -189,6 +214,10 @@ export type Existencia = {
   grupo: string | null;
   unidadesPorCaja: number;
   almacenId: string;
+  almacenNombre?: string;
+  almacenClasificacion?: ClasificacionAlmacen;
+  permiteVenta?: boolean;
+  almacenActivo?: boolean;
   cajas: number;
   reservado: number;
   disponible: number;

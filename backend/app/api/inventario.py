@@ -22,7 +22,7 @@ from app.api.catalogo import _producto_json
 from app.core.db import get_connection
 from app.core.fechas import ahora_utc
 from app.core.permisos import requiere_permiso
-from app.services import bitacora, costos_inventario, empresas
+from app.services import bitacora, costos_inventario, empresas, reportes_export
 from app.services import inventario as inv
 from app.services.ventas import exigir_modulo
 
@@ -124,9 +124,12 @@ def _abrir(cur, usuario: dict, empresa_id: str) -> dict:
 
 
 def _almacen(cur, almacen_id: str) -> None:
-    cur.execute('SELECT 1 FROM "Almacen" WHERE "id" = %s', (almacen_id,))
-    if not cur.fetchone():
+    cur.execute('SELECT "activo" FROM "Almacen" WHERE "id" = %s', (almacen_id,))
+    fila = cur.fetchone()
+    if not fila:
         raise HTTPException(400, "Almacen desconocido")
+    if not fila["activo"]:
+        raise HTTPException(409, "El almacen esta inactivo")
 
 
 def _productos_de(cur, empresa_id: str, ids: list[str]) -> None:
@@ -139,11 +142,54 @@ def _productos_de(cur, empresa_id: str, ids: list[str]) -> None:
 def existencias(
     empresaId: str,
     almacenId: str | None = None,
+    soloVendibles: bool = False,
     usuario: dict = Depends(requiere_permiso("inventario.ver")),
 ):
     with get_connection() as conn, conn.cursor() as cur:
         _abrir(cur, usuario, empresaId)
-        return inv.existencias(cur, empresaId, almacenId)
+        return inv.existencias(cur, empresaId, almacenId, solo_vendibles=soloVendibles)
+
+
+@router.get("/existencias/excel")
+def existencias_excel(
+    empresaId: str,
+    almacenId: str | None = None,
+    soloVendibles: bool = False,
+    usuario: dict = Depends(requiere_permiso("inventario.ver")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa = _abrir(cur, usuario, empresaId)
+        datos = reportes_export.existencias_excel(
+            cur, empresa=empresa, almacen_id=almacenId, solo_vendibles=soloVendibles
+        )
+    nombre = f"existencias_{empresa['codigo']}.xlsx"
+    return StreamingResponse(
+        datos,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nombre}"'},
+    )
+
+
+@router.get("/kardex/excel")
+def kardex_excel(
+    empresaId: str,
+    desde: date | None = None,
+    hasta: date | None = None,
+    almacenId: str | None = None,
+    productoId: str | None = None,
+    usuario: dict = Depends(requiere_permiso("inventario.ver")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa = _abrir(cur, usuario, empresaId)
+        datos = reportes_export.kardex_excel(
+            cur, empresa=empresa, desde=desde, hasta=hasta, almacen_id=almacenId, producto_id=productoId
+        )
+    nombre = f"kardex_{empresa['codigo']}.xlsx"
+    return StreamingResponse(
+        datos,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{nombre}"'},
+    )
 
 
 @router.get("/movimientos")

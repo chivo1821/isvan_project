@@ -529,6 +529,7 @@ class DespachoItemCreate(BaseModel):
 
 
 class ReversoDespacho(BaseModel):
+    id: Optional[str] = None
     fecha: Instante
     rutaId: str
     rutaNumero: str
@@ -538,6 +539,50 @@ class ReversoDespacho(BaseModel):
     motivo: str
     # La llegada que tenia marcada en esa ruta, si la tenia.
     llegadaEn: Optional[Instante] = None
+    revisadoEn: Optional[Instante] = None
+    revisadoPor: Optional[str] = None
+
+
+class DevolucionRutaItem(BaseModel):
+    id: str
+    despachoId: str
+    despachoNumero: str
+    numeroDocumento: str
+    tipoDocumento: Optional[str] = None
+    despachoEstado: str
+    despachoRutaActualId: Optional[str] = None
+    rutaId: str
+    rutaNumero: str
+    clienteId: str
+    clienteCodigo: str
+    clienteNombre: str
+    empresa: str
+    usuario: str
+    rol: str
+    alcance: Literal["RUTA", "DESPACHO", "REPARTIDOR"]
+    motivo: str
+    estadoAnterior: str
+    fecha: Instante
+    llegadaEn: Optional[Instante] = None
+    revisadoEn: Optional[Instante] = None
+    revisadoPor: Optional[str] = None
+
+
+class DevolucionesPendientesResponse(BaseModel):
+    pendientes: int
+    items: list[DevolucionRutaItem] = []
+
+
+class RevisarDevolucionResponse(BaseModel):
+    id: str
+    revisadoEn: Instante
+    revisadoPor: str
+    pendientes: int
+
+
+class RevisarTodasDevolucionesResponse(BaseModel):
+    revisados: int
+    pendientes: int
 
 
 TipoDocumentoDespacho = Literal["FA", "NE"]
@@ -800,6 +845,21 @@ class RutaProgramacion(BaseModel):
     vehiculoId: Optional[str] = None
     # Morocho: la segunda moto; en null se le quita (deja de ser Morocho).
     vehiculoApoyoId: Optional[str] = None
+
+
+class AgregarDespachosRutaRequest(BaseModel):
+    despachoIds: list[str] = Field(min_length=1, max_length=200)
+
+
+class PickingConsolidadoRequest(BaseModel):
+    rutaIds: list[str] = Field(default=[], max_length=200)
+    vehiculoId: Optional[str] = None
+    fecha: Optional[date] = None
+    fechaDesde: Optional[date] = None
+    fechaHasta: Optional[date] = None
+    almacenId: Optional[str] = None
+    empresa: Optional[Empresa] = None
+    estado: Optional[Literal["PLANIFICADA", "EN_TRANSITO", "COMPLETADA"]] = None
 
 
 # ---------- Sugerencia de agrupacion de rutas ----------

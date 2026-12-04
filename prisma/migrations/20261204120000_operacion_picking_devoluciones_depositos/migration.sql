@@ -20,6 +20,12 @@ ALTER TABLE "DespachoReverso"
 -- destructivo-aprobado: tabla DespachoReverso pequena, indice para bandeja de devoluciones pendientes
 CREATE INDEX "DespachoReverso_revisadoEn_idx" ON "DespachoReverso"("revisadoEn");
 
+-- Indices de rendimiento para control de peso (DespachoItem) y cruce en lote de Guia de Facturas
+CREATE INDEX IF NOT EXISTS "DespachoItem_despachoId_idx" ON "DespachoItem"("despachoId");
+CREATE INDEX IF NOT EXISTS "Venta_empresa_numDoc_ltrim_idx" ON "Venta"("empresa", LTRIM("numDoc", '0'));
+CREATE INDEX IF NOT EXISTS "DocumentoCobro_empresa_numero_ltrim_idx" ON "DocumentoCobro"("empresa", LTRIM("numero", '0'));
+CREATE INDEX IF NOT EXISTS "DocumentoVenta_empresaId_numero_ltrim_idx" ON "DocumentoVenta"("empresaId", LTRIM("numero", '0')) WHERE "numero" IS NOT NULL;
+
 -- CreateTable: GuiaCorrelativo
 CREATE TABLE "GuiaCorrelativo" (
     "empresa" "Empresa" NOT NULL,

@@ -5,6 +5,7 @@ import { apiGet } from "@/lib/api-client";
 import {
   empresaElegida,
   type Ajuste,
+  type Almacen,
   type EmpresaFiscal,
   type Existencia,
   type Producto,
@@ -36,7 +37,7 @@ export default async function InventarioPage({ searchParams }: { searchParams: P
   const [existencias, ajustes, almacenes, productos] = await Promise.all([
     apiGet<Existencia[]>(`/inventario/existencias?empresaId=${empresa.id}`).catch(() => []),
     apiGet<Ajuste[]>(`/inventario/ajustes?empresaId=${empresa.id}`).catch(() => []),
-    apiGet<{ id: string; nombre: string }[]>("/almacenes").catch(() => []),
+    apiGet<Almacen[]>("/almacenes?soloActivos=false").catch(() => []),
     apiGet<Producto[]>(`/catalogo/productos?empresaId=${empresa.id}`).catch(() => []),
   ]);
 
