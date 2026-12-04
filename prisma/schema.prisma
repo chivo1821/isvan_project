@@ -114,6 +114,14 @@ enum TipoMovimientoVenta {
   DEVOLUCION // DV y DN, con montos negativos
 }
 
+enum ClasificacionAlmacen {
+  VENTA
+  DEVOLUCIONES
+  DANADOS
+  CUARENTENA
+  TRANSITO
+}
+
 // ---------- Usuarios / autenticacion ----------
 
 model Usuario {
@@ -161,6 +169,9 @@ model Usuario {
   rutasCreadas          Ruta[]                   @relation("RutasCreadas")
   rutasCanceladas       Ruta[]                   @relation("RutasCanceladas")
   reversosDespacho      DespachoReverso[]        @relation("ReversosDespacho")
+  reversosRevisados     DespachoReverso[]        @relation("ReversosRevisados")
+  guiasRutaCreadas      GuiaRuta[]               @relation("GuiasRutaCreadas")
+  clasificacionesDevolucion ClasificacionDevolucionVenta[] @relation("ClasificacionesDevolucionVenta")
   sesiones              Sesion[]
   cargasVenta           VentaCarga[]
   listasPrecio          ListaPrecioCarga[]       @relation("ListasPrecioSubidasPor")
@@ -226,7 +237,11 @@ model Almacen {
   ciudad         String
   lat            Float
   lng            Float
-  esFrigorifico  Boolean @default(true)
+  esFrigorifico  Boolean              @default(true)
+  clasificacion  ClasificacionAlmacen @default(VENTA)
+  permiteVenta   Boolean              @default(true)
+  codigo         String?
+  activo         Boolean              @default(true)
 
   despachosOrigen     Despacho[]           @relation("DespachoOrigen")
   vehiculos           Vehiculo[]
@@ -433,10 +448,14 @@ model DespachoReverso {
   // El lugar que tenia en la ruta, para mostrarla en su sitio (en rojo) en la
   // linea de tiempo. Vacio en los reversos de antes de 2026-11-12.
   ordenEnRuta    Int?
+  revisadoEn     DateTime?
+  revisadoPorId  String?
+  revisadoPor    Usuario?       @relation("ReversosRevisados", fields: [revisadoPorId], references: [id], onDelete: SetNull)
 
   @@index([despachoId])
   @@index([rutaId])
   @@index([fecha])
+  @@index([revisadoEn])
 }
 
 // ---------- Rutas (multi-parada) ----------
@@ -495,6 +514,7 @@ model Ruta {
   paradasLiquidadas LiquidacionDeliveryParada[]
   paradasExcluidas  ParadaDeliveryExcluida[]
   reversos          DespachoReverso[]
+  guias             GuiaRuta[]
 
   @@index([salidaProgramada])
   @@index([vehiculoId, estado])
@@ -2091,4 +2111,75 @@ model UltimaPosicion {
   bateria    Float?
   tomadaEn   DateTime
   recibidaEn DateTime @default(now())
+}
+
+// ---------- Guias de facturas por ruta ----------
+
+model GuiaCorrelativo {
+  empresa   Empresa @id
+  siguiente Int     @default(1)
+}
+
+model GuiaRuta {
+  id             String   @id @default(cuid())
+  organizacionId String   @default("org-principal")
+  rutaId         String
+  ruta           Ruta     @relation(fields: [rutaId], references: [id], onDelete: Cascade)
+  empresa        Empresa
+  numero         String
+  creadaEn       DateTime @default(now())
+  creadaPorId    String?
+  creadaPor      Usuario? @relation("GuiasRutaCreadas", fields: [creadaPorId], references: [id], onDelete: SetNull)
+
+  @@unique([rutaId, empresa])
+  @@unique([empresa, numero])
+}
+
+// ---------- Clasificacion de devoluciones de venta (areas imputables) ----------
+
+model AreaImputable {
+  id             String                         @id @default(cuid())
+  organizacionId String                         @default("org-principal")
+  codigo         String
+  nombre         String
+  activa         Boolean                        @default(true)
+  orden          Int                            @default(0)
+
+  motivos         MotivoDevolucionVenta[]
+  clasificaciones ClasificacionDevolucionVenta[]
+
+  @@unique([organizacionId, codigo])
+}
+
+model MotivoDevolucionVenta {
+  id              String                         @id @default(cuid())
+  organizacionId  String                         @default("org-principal")
+  areaImputableId String
+  areaImputable   AreaImputable                  @relation(fields: [areaImputableId], references: [id], onDelete: Cascade)
+  nombre          String
+  activo          Boolean                        @default(true)
+
+  clasificaciones ClasificacionDevolucionVenta[]
+
+  @@unique([areaImputableId, nombre])
+}
+
+model ClasificacionDevolucionVenta {
+  id               String                @id @default(cuid())
+  organizacionId   String                @default("org-principal")
+  empresa          Empresa
+  codTipoDoc       String
+  numDoc           String
+  areaImputableId  String
+  areaImputable    AreaImputable         @relation(fields: [areaImputableId], references: [id])
+  motivoId         String
+  motivo           MotivoDevolucionVenta @relation(fields: [motivoId], references: [id])
+  observacion      String?
+  clasificadoPorId String?
+  clasificadoPor   Usuario?              @relation("ClasificacionesDevolucionVenta", fields: [clasificadoPorId], references: [id], onDelete: SetNull)
+  clasificadoEn    DateTime              @default(now())
+
+  @@unique([empresa, codTipoDoc, numDoc])
+  @@index([empresa, areaImputableId])
+  @@index([motivoId])
 }
