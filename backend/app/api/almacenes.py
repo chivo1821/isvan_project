@@ -44,7 +44,7 @@ class AlmacenOut(BaseModel):
 class AlmacenCreate(BaseModel):
     nombre: str = Field(min_length=2, max_length=120)
     codigo: Optional[str] = Field(default=None, max_length=40)
-    tipo: str = Field(default="CD", min_length=1, max_length=40)
+    tipo: str = Field(default="Centro de distribución", min_length=1, max_length=40)
     direccion: str = Field(default="", max_length=300)
     ciudad: str = Field(default="", max_length=100)
     lat: float = 10.5
@@ -58,7 +58,7 @@ class AlmacenCreate(BaseModel):
 class AlmacenUpdate(BaseModel):
     nombre: str = Field(min_length=2, max_length=120)
     codigo: Optional[str] = Field(default=None, max_length=40)
-    tipo: str = Field(default="CD", min_length=1, max_length=40)
+    tipo: str = Field(default="Centro de distribución", min_length=1, max_length=40)
     direccion: str = Field(default="", max_length=300)
     ciudad: str = Field(default="", max_length=100)
     lat: Optional[float] = None

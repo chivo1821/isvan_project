@@ -32,6 +32,23 @@ export function ClasificacionAlmacenBadge({ clasificacion }: { clasificacion?: C
   );
 }
 
+const TIPOS_INSTALACION = [
+  "Centro de distribución",
+  "Sucursal / Depósito",
+  "Cava / Cuarto frío",
+  "Planta",
+  "Tienda",
+] as const;
+
+function normalizarTipoInstalacion(tipo?: string | null): string {
+  const limpio = (tipo ?? "").trim();
+  if (!limpio || limpio.toUpperCase() === "CD" || limpio.toLowerCase() === "centro de distribucion") {
+    return "Centro de distribución";
+  }
+  const exacto = TIPOS_INSTALACION.find((t) => t.toLowerCase() === limpio.toLowerCase());
+  return exacto ?? "Centro de distribución";
+}
+
 type FormDeposito = {
   nombre: string;
   codigo: string;
@@ -46,7 +63,7 @@ type FormDeposito = {
 const FORM_VACIO: FormDeposito = {
   nombre: "",
   codigo: "",
-  tipo: "CD",
+  tipo: "Centro de distribución",
   ciudad: "",
   direccion: "",
   clasificacion: "VENTA",
@@ -69,7 +86,7 @@ function DepositoDialog({
     ? {
         nombre: almacen.nombre,
         codigo: almacen.codigo ?? "",
-        tipo: almacen.tipo,
+        tipo: normalizarTipoInstalacion(almacen.tipo),
         ciudad: almacen.ciudad,
         direccion: almacen.direccion,
         clasificacion: almacen.clasificacion ?? "VENTA",
@@ -94,7 +111,7 @@ function DepositoDialog({
       const payload = {
         nombre: form.nombre.trim(),
         codigo: form.codigo.trim() || null,
-        tipo: form.tipo.trim() || "CD",
+        tipo: form.tipo || "Centro de distribución",
         ciudad: form.ciudad.trim(),
         direccion: form.direccion.trim(),
         clasificacion: form.clasificacion,
@@ -181,13 +198,22 @@ function DepositoDialog({
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="dep-tipo">Tipo físico</Label>
-            <Input
-              id="dep-tipo"
+            <Label htmlFor="dep-tipo">Tipo de instalación</Label>
+            <Select
               value={form.tipo}
-              onChange={(e) => setForm({ ...form, tipo: e.target.value })}
-              placeholder="CD, Sucursal, Cuarto Frío..."
-            />
+              onValueChange={(v) => setForm({ ...form, tipo: v })}
+            >
+              <SelectTrigger id="dep-tipo" className="h-9">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {TIPOS_INSTALACION.map((t) => (
+                  <SelectItem key={t} value={t}>
+                    {t}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
           <div className="space-y-1.5">
