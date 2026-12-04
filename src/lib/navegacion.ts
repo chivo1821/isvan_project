@@ -148,6 +148,7 @@ export const AREAS: Area[] = [
   { id: "mis-indicadores", label: "Indicadores", icon: BarChart3Icon, roles: ["VENDEDOR"], secciones: [{ label: "Indicadores", href: "/vendedor/indicadores" }] },
   { id: "mi-censo", label: "Censo", icon: ClipboardCheckIcon, roles: ["VENDEDOR"], secciones: [{ label: "Censo", href: "/vendedor/censo" }] },
   { id: "supervision", label: "Vendedores", icon: MapPinCheckIcon, roles: ["SUPERVISOR"], secciones: [{ label: "Vendedores", href: "/supervisor" }] },
+  { id: "indicadores-supervisor", label: "Indicadores", icon: BarChart3Icon, roles: ["SUPERVISOR"], secciones: [{ label: "Indicadores", href: "/supervisor/indicadores" }] },
   { id: "censo-supervisor", label: "Censo de clientes", icon: ClipboardCheckIcon, roles: ["SUPERVISOR"], secciones: [{ label: "Censo de clientes", href: "/censo" }] },
   { id: "mis-pedidos", label: "Mis pedidos", icon: NavigationIcon, roles: ["REPARTIDOR"], secciones: [{ label: "Mis pedidos", href: "/despachador" }] },
   { id: "mi-cuenta", label: "Mi estado de cuenta", icon: WalletIcon, roles: ["REPARTIDOR"], secciones: [{ label: "Mi estado de cuenta", href: "/despachador/cuenta" }] },

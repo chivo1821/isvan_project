@@ -455,45 +455,61 @@ def _sus_rutas_en(cur, usuario: dict, empresa: str) -> list[str]:
 
 
 @router.get("/indicadores/opciones")
-def opciones_indicadores(empresa: str | None = None, usuario: dict = Depends(requiere_rol("VENDEDOR"))):
-    """Opciones de los filtros, limitadas a sus rutas. Sin empresa (o con una
-    en la que no tiene rutas) toma la primera en la que si tiene; sin ninguna
-    ruta asignada devuelve solo `empresas: []`."""
+def opciones_indicadores(
+    empresa: str | None = None,
+    usuario: dict = Depends(requiere_rol("VENDEDOR", "SUPERVISOR")),
+):
+    """Opciones de los filtros. Para VENDEDOR, limitadas a sus rutas (sin ruta
+    devuelve `empresas: []`); para SUPERVISOR o ADMIN, todas las rutas de ambas empresas."""
     with get_connection() as conn, conn.cursor() as cur:
-        empresas = _sus_empresas(cur, usuario)
-        if not empresas:
-            return {"empresas": []}
-        elegida = empresa if empresa in empresas else empresas[0]
-        rutas = _sus_rutas_en(cur, usuario, elegida)
-        return {**ind.construir_opciones(cur, elegida, rutas), "empresas": empresas, "empresa": elegida}
+        if es_vendedor(usuario):
+            empresas_disp = _sus_empresas(cur, usuario)
+            if not empresas_disp:
+                return {"empresas": []}
+            elegida = empresa if empresa in empresas_disp else empresas_disp[0]
+            rutas = _sus_rutas_en(cur, usuario, elegida)
+            return {**ind.construir_opciones(cur, elegida, rutas), "empresas": empresas_disp, "empresa": elegida}
+        empresas_disp = list(EMPRESAS)
+        elegida = empresa if empresa in empresas_disp else empresas_disp[0]
+        return {**ind.construir_opciones(cur, elegida, None), "empresas": empresas_disp, "empresa": elegida}
 
 
 @router.get("/indicadores/tablero")
 def tablero_indicadores(
     f: iv.Filtros = Depends(ind._filtros),
-    usuario: dict = Depends(requiere_rol("VENDEDOR")),
+    usuario: dict = Depends(requiere_rol("VENDEDOR", "SUPERVISOR")),
 ):
-    """El tablero de sus rutas. Sin ruta elegida, todas las suyas; pedir una
-    ajena es un 403, no un filtro vacio que la deje adivinar."""
+    """El tablero de ventas. Para VENDEDOR, acotado a sus rutas (pedir una
+    ajena devuelve 403); para SUPERVISOR o ADMIN, todas las rutas."""
     with get_connection() as conn, conn.cursor() as cur:
-        rutas = _sus_rutas_en(cur, usuario, f.empresa)
-        ajenas = [r for r in f.rutas if r not in rutas]
-        if ajenas:
-            raise HTTPException(403, "Solo puedes ver tus rutas asignadas")
-        tablero = ind.armar_tablero(cur, replace(f, rutas=f.rutas or rutas), con_brechas=False)
-        # La lista de rutas disponibles ignora a proposito el filtro de ruta
-        # (ver iv.opciones_disponibles): sin esto mostraria las ajenas.
-        disponibles = tablero["opcionesDisponibles"]
-        disponibles["rutas"] = [r for r in disponibles["rutas"] if r in rutas]
-        return tablero
+        if es_vendedor(usuario):
+            rutas = _sus_rutas_en(cur, usuario, f.empresa)
+            ajenas = [r for r in f.rutas if r not in rutas]
+            if ajenas:
+                raise HTTPException(403, "Solo puedes ver tus rutas asignadas")
+            tablero = ind.armar_tablero(cur, replace(f, rutas=f.rutas or rutas), con_brechas=False)
+            # La lista de rutas disponibles ignora a proposito el filtro de ruta
+            # (ver iv.opciones_disponibles): sin esto mostraria las ajenas.
+            disponibles = tablero["opcionesDisponibles"]
+            disponibles["rutas"] = [r for r in disponibles["rutas"] if r in rutas]
+            return tablero
+        return ind.armar_tablero(cur, f, con_brechas=False)
 
 
 @router.get("/indicadores/cuadro-metas")
-def cuadro_metas_vendedor(empresa: str, mes: date, usuario: dict = Depends(requiere_rol("VENDEDOR"))):
-    """El cuadro de metas en litros del mes, solo con sus rutas: las metas
-    las carga el ADMIN (ver /indicadores/metas) y aca se leen."""
+def cuadro_metas_vendedor(
+    empresa: str,
+    mes: date,
+    usuario: dict = Depends(requiere_rol("VENDEDOR", "SUPERVISOR")),
+):
+    """El cuadro de metas en litros del mes (solo lectura): acotado a sus
+    rutas para VENDEDOR; todas las rutas para SUPERVISOR o ADMIN."""
     with get_connection() as conn, conn.cursor() as cur:
-        return cuadro_metas.cuadro(cur, empresa, mes, _sus_rutas_en(cur, usuario, empresa))
+        if es_vendedor(usuario):
+            return cuadro_metas.cuadro(cur, empresa, mes, _sus_rutas_en(cur, usuario, empresa))
+        if empresa not in EMPRESAS:
+            raise HTTPException(400, "empresa debe ser ISVAN o TRALOG")
+        return cuadro_metas.cuadro(cur, empresa, mes, None)
 
 
 @router.get("/censo/pendientes")
