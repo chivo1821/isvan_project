@@ -1,5 +1,5 @@
 import { PageHeader } from "@/components/layout/page-header";
-import { ClientesFichas, PreciosListas, ProductosTabla } from "@/components/modules/administrativo/catalogo";
+import { PreciosListas, ProductosTabla } from "@/components/modules/administrativo/catalogo";
 import { SelectorEmpresa } from "@/components/modules/administrativo/comunes";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { apiGet } from "@/lib/api-client";
@@ -17,18 +17,16 @@ export default async function CatalogoPage({ searchParams }: { searchParams: Pro
     <div className="space-y-6">
       <PageHeader
         title="Catálogo y precios"
-        subtitle="Productos, listas de precio en USD y la ficha fiscal de los clientes. Hasta el corte se completan desde el extracto de ventas."
+        subtitle="Productos y listas de precio en USD. Las fichas fiscales de los clientes se gestionan en el módulo de Clientes."
         actions={<SelectorEmpresa empresas={empresas} actual={empresa.id} />}
       />
       <Tabs defaultValue="productos">
         <TabsList>
           <TabsTrigger value="productos">Productos ({productos.length})</TabsTrigger>
           <TabsTrigger value="precios">Precios</TabsTrigger>
-          <TabsTrigger value="clientes">Ficha fiscal</TabsTrigger>
         </TabsList>
         <TabsContent value="productos" className="pt-3"><ProductosTabla empresaId={empresa.id} productos={productos} /></TabsContent>
         <TabsContent value="precios" className="pt-3"><PreciosListas empresaId={empresa.id} listas={listas} /></TabsContent>
-        <TabsContent value="clientes" className="pt-3"><ClientesFichas empresaId={empresa.id} listas={listas} /></TabsContent>
       </Tabs>
     </div>
   );

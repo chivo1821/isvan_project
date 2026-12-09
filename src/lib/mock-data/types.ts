@@ -86,6 +86,16 @@ export type Cliente = {
    * extracto de ventas y pesa al sugerir cómo agrupar despachos en un viaje.
    */
   rutaComercial?: string | null;
+  rifCedula?: string | null;
+  razonSocial?: string | null;
+  domicilioFiscal?: string | null;
+  contribuyenteEspecial?: boolean;
+  porcentajeRetencionIva?: number | null;
+  limiteCreditoUsd?: number | null;
+  diasCredito?: number | null;
+  rutaVenta?: string | null;
+  tipoVenta?: string | null;
+  listaPrecioCodigo?: string | null;
 };
 
 // Texto libre (viene del Excel o de carga manual) — ya no hay catalogo de

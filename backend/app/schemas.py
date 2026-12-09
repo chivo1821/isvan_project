@@ -509,6 +509,16 @@ class Cliente(BaseModel):
     # Ruta comercial (de venta/reparto) del negocio, p.ej. "R-07" — no es la
     # Ruta (viaje) de este sistema. Ver plan_rutas.py.
     rutaComercial: Optional[str] = None
+    rifCedula: Optional[str] = None
+    razonSocial: Optional[str] = None
+    domicilioFiscal: Optional[str] = None
+    contribuyenteEspecial: bool = False
+    porcentajeRetencionIva: Optional[int] = None
+    limiteCreditoUsd: Optional[float] = None
+    diasCredito: Optional[int] = None
+    rutaVenta: Optional[str] = None
+    tipoVenta: Optional[str] = None
+    listaPrecioCodigo: Optional[str] = None
 
 
 class ClienteCreate(BaseModel):
@@ -523,6 +533,16 @@ class ClienteCreate(BaseModel):
     telefono: str
     email: Optional[str] = None
     rutaComercial: Optional[str] = None
+    rifCedula: Optional[str] = None
+    razonSocial: Optional[str] = None
+    domicilioFiscal: Optional[str] = None
+    contribuyenteEspecial: bool = False
+    porcentajeRetencionIva: Optional[int] = None
+    limiteCreditoUsd: Optional[float] = Field(default=None, ge=0)
+    diasCredito: Optional[int] = Field(default=None, ge=0, le=365)
+    rutaVenta: Optional[str] = None
+    tipoVenta: Optional[str] = None
+    listaPrecioCodigo: Optional[str] = None
 
 
 # ---------- Despachos ----------

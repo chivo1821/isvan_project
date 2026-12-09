@@ -69,7 +69,6 @@ export const AREAS: Area[] = [
       { label: "Resultados y gastos", href: "/gastos", claves: "estado de resultados excel" },
       ...soloAdministrativo([
         { label: "Pedidos", href: "/administrativo/pedidos" },
-        { label: "Revisión de crédito", href: "/administrativo/credito", roles: ADMIN, claves: "solvencia bloqueo aprobar credito" },
         { label: "Documentos de venta", href: "/administrativo/documentos", claves: "facturas notas de credito" },
         { label: "Libro de ventas", href: "/administrativo/libro", claves: "iva seniat" },
       ]),
@@ -86,6 +85,14 @@ export const AREAS: Area[] = [
       { label: "Tablero", href: "/cobranzas", claves: "cartera deuda" },
       { label: "Pagos por verificar", href: "/cobranzas/pagos", claves: "comprobantes" },
       { label: "Clientes", href: "/cobranzas/clientes", claves: "estado de cuenta" },
+      ...soloAdministrativo([
+        {
+          label: "Revisión de crédito",
+          href: "/administrativo/credito",
+          roles: ADMIN,
+          claves: "solvencia bloqueo aprobar credito clientes",
+        },
+      ]),
     ],
   },
   {

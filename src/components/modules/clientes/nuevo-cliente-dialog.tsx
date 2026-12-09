@@ -6,8 +6,10 @@ import { PlusIcon } from "lucide-react";
 import { Controller, useForm } from "react-hook-form";
 import { toast } from "sonner";
 import { z } from "zod";
-import { apiPost } from "@/lib/api-client";
+import { apiPost, mensajeDeError } from "@/lib/api-client";
+import type { ListaPrecio } from "@/lib/administrativo";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogClose,
@@ -29,6 +31,8 @@ import {
 } from "@/components/ui/select";
 import type { Cliente, Empresa } from "@/lib/mock-data";
 
+const SIN_LISTA = "__sin_lista";
+
 const clienteSchema = z.object({
   empresa: z.enum(["ISVAN", "TRALOG"], { error: "Selecciona una empresa" }),
   codigo: z.string().min(1, "El código es obligatorio"),
@@ -41,15 +45,34 @@ const clienteSchema = z.object({
   telefono: z.string().min(1, "El teléfono es obligatorio"),
   email: z.union([z.email("Ingresa un email válido"), z.literal("")]).optional(),
   rutaComercial: z.string().optional(),
+  rifCedula: z.string().optional(),
+  razonSocial: z.string().optional(),
+  domicilioFiscal: z.string().optional(),
+  listaPrecioCodigo: z.string().optional(),
+  limiteCreditoUsd: z.string().optional(),
+  diasCredito: z.string().optional(),
+  rutaVenta: z.string().optional(),
+  tipoVenta: z.string().optional(),
+  contribuyenteEspecial: z.boolean().optional(),
+  porcentajeRetencionIva: z.number().optional(),
 });
 
 type ClienteFormValues = z.infer<typeof clienteSchema>;
 
-export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => void }) {
+export function NuevoClienteDialog({
+  onAdd,
+  esAdmin = false,
+  listasPorEmpresa = {},
+}: {
+  onAdd: (cliente: Cliente) => void;
+  esAdmin?: boolean;
+  listasPorEmpresa?: Record<string, ListaPrecio[]>;
+}) {
   const [open, setOpen] = useState(false);
   const {
     control,
     register,
+    watch,
     handleSubmit,
     reset,
     formState: { errors, isSubmitting },
@@ -67,10 +90,37 @@ export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => voi
       telefono: "",
       email: "",
       rutaComercial: "",
+      rifCedula: "",
+      razonSocial: "",
+      domicilioFiscal: "",
+      listaPrecioCodigo: "",
+      limiteCreditoUsd: "",
+      diasCredito: "",
+      rutaVenta: "",
+      tipoVenta: "",
+      contribuyenteEspecial: false,
+      porcentajeRetencionIva: 75,
     },
   });
 
+  const empresaSeleccionada = watch("empresa");
+  const contribuyenteEspecial = watch("contribuyenteEspecial");
+  const listasDisponibles = empresaSeleccionada ? listasPorEmpresa[empresaSeleccionada] ?? [] : [];
+
   async function onSubmit(values: ClienteFormValues) {
+    const limiteRaw = values.limiteCreditoUsd?.trim();
+    const diasRaw = values.diasCredito?.trim();
+    const limiteCreditoUsd = limiteRaw ? Number(limiteRaw.replace(",", ".")) : undefined;
+    const diasCredito = diasRaw ? Number(diasRaw) : undefined;
+    if (limiteCreditoUsd !== undefined && (!Number.isFinite(limiteCreditoUsd) || limiteCreditoUsd < 0)) {
+      toast.error("El límite de crédito debe ser un número válido");
+      return;
+    }
+    if (diasCredito !== undefined && (!Number.isInteger(diasCredito) || diasCredito < 0 || diasCredito > 365)) {
+      toast.error("Los días de crédito deben ser un entero entre 0 y 365");
+      return;
+    }
+
     try {
       const cliente = await apiPost<Cliente>("/clientes", {
         empresa: values.empresa,
@@ -79,11 +129,24 @@ export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => voi
         tipo: values.tipo.trim(),
         direccion: values.direccion.trim(),
         ciudad: values.ciudad.trim(),
-        lat: values.lat,
-        lng: values.lng,
+        lat: Number.isFinite(values.lat) ? values.lat : undefined,
+        lng: Number.isFinite(values.lng) ? values.lng : undefined,
         telefono: values.telefono.trim(),
         email: values.email?.trim() || undefined,
         rutaComercial: values.rutaComercial?.trim() || undefined,
+        rifCedula: values.rifCedula?.trim() || undefined,
+        razonSocial: values.razonSocial?.trim() || undefined,
+        domicilioFiscal: values.domicilioFiscal?.trim() || undefined,
+        listaPrecioCodigo:
+          values.listaPrecioCodigo && values.listaPrecioCodigo !== SIN_LISTA
+            ? values.listaPrecioCodigo.trim()
+            : undefined,
+        limiteCreditoUsd,
+        diasCredito,
+        rutaVenta: values.rutaVenta?.trim() || undefined,
+        tipoVenta: values.tipoVenta?.trim() || undefined,
+        contribuyenteEspecial: Boolean(values.contribuyenteEspecial),
+        porcentajeRetencionIva: values.contribuyenteEspecial ? values.porcentajeRetencionIva ?? 75 : undefined,
       });
       onAdd(cliente);
       toast.success(`Cliente ${cliente.nombre} agregado`);
@@ -91,7 +154,7 @@ export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => voi
       setOpen(false);
     } catch (err) {
       toast.error("No se pudo agregar el cliente", {
-        description: err instanceof Error ? err.message : undefined,
+        description: mensajeDeError(err, "Revisa los datos"),
       });
     }
   }
@@ -110,12 +173,12 @@ export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => voi
           Agregar cliente
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <form onSubmit={handleSubmit(onSubmit)} className="contents">
           <DialogHeader>
             <DialogTitle>Agregar cliente</DialogTitle>
             <DialogDescription>
-              Las coordenadas son necesarias para poder incluir a este cliente en una ruta más adelante.
+              Registra los datos de despacho y, si corresponde, la ficha fiscal y crédito del cliente.
             </DialogDescription>
           </DialogHeader>
 
@@ -146,7 +209,7 @@ export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => voi
             </div>
 
             <div className="space-y-1.5 sm:col-span-2">
-              <Label htmlFor="nombre">Nombre</Label>
+              <Label htmlFor="nombre">Nombre comercial</Label>
               <Input id="nombre" placeholder="Nombre del cliente" {...register("nombre")} />
               {errors.nombre && <p className="text-xs text-destructive">{errors.nombre.message}</p>}
             </div>
@@ -191,11 +254,107 @@ export function NuevoClienteDialog({ onAdd }: { onAdd: (cliente: Cliente) => voi
             <div className="space-y-1.5 sm:col-span-2">
               <Label htmlFor="rutaComercial">Ruta comercial (opcional)</Label>
               <Input id="rutaComercial" placeholder="R-07" {...register("rutaComercial")} />
-              <p className="text-xs text-muted-foreground">
-                Ruta de venta/reparto a la que pertenece el cliente. Si el Excel de ventas la trae, se
-                actualiza sola al importar los despachos.
-              </p>
             </div>
+
+            {esAdmin && (
+              <>
+                <div className="mt-2 border-t border-border pt-3 sm:col-span-2">
+                  <p className="text-sm font-semibold">Ficha fiscal y crédito (opcional)</p>
+                  <p className="text-xs text-muted-foreground">
+                    Necesario para facturar y tomar pedidos con precios por lista A, B o C.
+                  </p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="rifCedula">RIF o cédula</Label>
+                  <Input id="rifCedula" placeholder="J-12345678-9" {...register("rifCedula")} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="razonSocial">Razón social fiscal</Label>
+                  <Input id="razonSocial" placeholder="Si difiere del nombre" {...register("razonSocial")} />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="domicilioFiscal">Domicilio fiscal</Label>
+                  <Input id="domicilioFiscal" placeholder="Dirección fiscal registrada en el SENIAT" {...register("domicilioFiscal")} />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="listaPrecioCodigo">Lista de precio</Label>
+                  <Controller
+                    control={control}
+                    name="listaPrecioCodigo"
+                    render={({ field }) => (
+                      <Select
+                        value={field.value || SIN_LISTA}
+                        onValueChange={(v) => field.onChange(v === SIN_LISTA ? "" : v)}
+                        disabled={!empresaSeleccionada}
+                      >
+                        <SelectTrigger id="listaPrecioCodigo" className="w-full">
+                          <SelectValue placeholder={empresaSeleccionada ? "Sin asignar" : "Elige empresa primero"} />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value={SIN_LISTA}>Sin lista asignada</SelectItem>
+                          {listasDisponibles.map((l) => (
+                            <SelectItem key={l.id} value={l.codigo}>
+                              {l.codigo} — {l.nombre}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="diasCredito">Días de crédito</Label>
+                  <Input id="diasCredito" inputMode="numeric" placeholder="Ej. 7" {...register("diasCredito")} />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="limiteCreditoUsd">Límite de crédito (USD)</Label>
+                  <Input id="limiteCreditoUsd" inputMode="decimal" placeholder="Ej. 1500" {...register("limiteCreditoUsd")} />
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="tipoVenta">Canal / tipo de venta</Label>
+                  <Input id="tipoVenta" placeholder="TRADICIONAL / CADENA" {...register("tipoVenta")} />
+                </div>
+
+                <div className="space-y-1.5 sm:col-span-2">
+                  <Label htmlFor="rutaVenta">Ruta de venta</Label>
+                  <Input id="rutaVenta" placeholder="Si difiere de la ruta comercial (ej. R3)" {...register("rutaVenta")} />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 sm:col-span-2">
+                  <Controller
+                    control={control}
+                    name="contribuyenteEspecial"
+                    render={({ field }) => (
+                      <label className="flex items-center gap-2 text-sm">
+                        <Checkbox checked={field.value === true} onCheckedChange={(v) => field.onChange(v === true)} />
+                        Contribuyente especial (retiene IVA)
+                      </label>
+                    )}
+                  />
+                  {contribuyenteEspecial && (
+                    <Controller
+                      control={control}
+                      name="porcentajeRetencionIva"
+                      render={({ field }) => (
+                        <select
+                          aria-label="Porcentaje retención IVA"
+                          className="h-8 rounded-md border border-input bg-transparent px-2 text-sm"
+                          value={field.value ?? 75}
+                          onChange={(e) => field.onChange(Number(e.target.value))}
+                        >
+                          <option value={75}>75 %</option>
+                          <option value={100}>100 %</option>
+                        </select>
+                      )}
+                    />
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           <DialogFooter>

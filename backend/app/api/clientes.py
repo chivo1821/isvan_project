@@ -5,6 +5,7 @@ import openpyxl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel
 
+from app.api.catalogo import normalizar_rif_cedula
 from app.core.auth import get_current_user, requiere_rol
 from app.core.db import get_connection
 from app.core.permisos import es_repartidor, vehiculo_asignado
@@ -167,15 +168,35 @@ def _crear_cliente_interno(cur, data: ClienteCreate) -> dict:
     # como NULL para que el cliente aparezca claramente "sin ubicacion" en
     # vez de como un punto en medio del Atlantico.
     lat, lng = (None, None) if sin_ubicacion(data.lat, data.lng) else (data.lat, data.lng)
+    if data.contribuyenteEspecial and data.porcentajeRetencionIva not in (75, 100):
+        raise HTTPException(400, "Un contribuyente especial retiene el 75 o el 100 % del IVA")
+    rif_cedula = normalizar_rif_cedula(data.rifCedula)
+    razon_social = (data.razonSocial or "").strip() or None
+    domicilio_fiscal = (data.domicilioFiscal or "").strip() or None
+    porcentaje_retencion = data.porcentajeRetencionIva if data.contribuyenteEspecial else None
+    ruta_venta = (data.rutaVenta or "").strip() or (data.rutaComercial or "").strip() or None
+    tipo_venta = (data.tipoVenta or "").strip() or None
+    lista_codigo = (data.listaPrecioCodigo or "").strip() or None
+    if lista_codigo is not None:
+        cur.execute(
+            'SELECT 1 FROM "ListaPrecio" l JOIN "EmpresaFiscal" e ON e."id" = l."empresaId" '
+            'WHERE e."codigo" = %s AND l."codigo" = %s',
+            (data.empresa, lista_codigo),
+        )
+        if not cur.fetchone():
+            raise HTTPException(404, f'No existe la lista de precio "{lista_codigo}" en {data.empresa}')
     cur.execute(
         'INSERT INTO "Cliente" '
         '("id", "empresa", "codigo", "nombre", "tipo", "direccion", "ciudad", "lat", "lng", "telefono", '
-        '"email", "rutaComercial") '
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
+        '"email", "rutaComercial", "rifCedula", "razonSocial", "domicilioFiscal", "contribuyenteEspecial", '
+        '"porcentajeRetencionIva", "limiteCreditoUsd", "diasCredito", "rutaVenta", "tipoVenta", "listaPrecioCodigo") '
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
         (
             cliente_id, data.empresa, data.codigo, data.nombre, data.tipo,
             data.direccion, data.ciudad, lat, lng, data.telefono, data.email,
-            data.rutaComercial,
+            data.rutaComercial, rif_cedula, razon_social, domicilio_fiscal,
+            bool(data.contribuyenteEspecial), porcentaje_retencion,
+            data.limiteCreditoUsd, data.diasCredito, ruta_venta, tipo_venta, lista_codigo,
         ),
     )
     return cur.fetchone()

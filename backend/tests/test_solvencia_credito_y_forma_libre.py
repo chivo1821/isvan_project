@@ -184,6 +184,11 @@ def entorno_ventas(db, cliente_api, usuario):
     alm_id = f"alm-fl-{tag}"
     db.execute(
         'INSERT INTO "Almacen" ("id", "nombre", "tipo", "direccion", "ciudad", "lat", "lng", "permiteVenta", "activo") '
+        "VALUES ('alm-catia', 'Almacen Catia', 'Centro de Distribucion', 'Catia', 'Caracas', 10.5, -66.9, true, true) "
+        "ON CONFLICT DO NOTHING"
+    )
+    db.execute(
+        'INSERT INTO "Almacen" ("id", "nombre", "tipo", "direccion", "ciudad", "lat", "lng", "permiteVenta", "activo") '
         "VALUES (%s, 'Almacen Solvencia', 'Centro de Distribucion', 'Catia', 'Caracas', 10.5, -66.9, true, true)",
         (alm_id,),
     )
@@ -807,4 +812,66 @@ def test_h8_sanitizar_celda_excel_hardening():
     assert _sanitizar_celda_excel("TRALOG C.A.") == "TRALOG C.A."
     assert _sanitizar_celda_excel(123.45) == 123.45
     assert _sanitizar_celda_excel(None) is None
+
+
+def test_crear_cliente_con_ficha_fiscal_completa(entorno_ventas, db):
+    e = entorno_ventas
+    api = e["api_admin"]
+    cod = f"FISC-{e['tag']}"
+    creado_id = None
+    try:
+        r_bad_lista = api.post(
+            "/clientes",
+            json={
+                "empresa": "TRALOG",
+                "codigo": cod,
+                "nombre": "Cliente Invalido",
+                "tipo": "Tienda",
+                "direccion": "Calle 1",
+                "ciudad": "Caracas",
+                "telefono": "02121234567",
+                "listaPrecioCodigo": "NO-EXISTE",
+            },
+        )
+        assert r_bad_lista.status_code == 404
+
+        r_ok = api.post(
+            "/clientes",
+            json={
+                "empresa": "TRALOG",
+                "codigo": cod,
+                "nombre": "Cliente Ficha Directa",
+                "tipo": "Distribuidor",
+                "direccion": "Av Principal",
+                "ciudad": "Caracas",
+                "telefono": "02129998877",
+                "rutaComercial": "R2",
+                "rifCedula": "j-12345678-9",
+                "razonSocial": "DISTRIBUIDORA FICHA DIRECTA C.A.",
+                "domicilioFiscal": "Torre Este Piso 3",
+                "contribuyenteEspecial": True,
+                "porcentajeRetencionIva": 75,
+                "limiteCreditoUsd": 1500.5,
+                "diasCredito": 10,
+                "tipoVenta": "MODERNO",
+                "listaPrecioCodigo": f"LFL-{e['tag']}",
+            },
+        )
+        assert r_ok.status_code == 201, r_ok.text
+        body = r_ok.json()
+        creado_id = body["id"]
+        assert body["rifCedula"] == "J-12345678-9"
+        assert body["razonSocial"] == "DISTRIBUIDORA FICHA DIRECTA C.A."
+        assert body["domicilioFiscal"] == "Torre Este Piso 3"
+        assert body["contribuyenteEspecial"] is True
+        assert body["porcentajeRetencionIva"] == 75
+        assert body["limiteCreditoUsd"] == pytest.approx(1500.5)
+        assert body["diasCredito"] == 10
+        assert body["rutaVenta"] == "R2"
+        assert body["tipoVenta"] == "MODERNO"
+        assert body["listaPrecioCodigo"] == f"LFL-{e['tag']}"
+    finally:
+        if creado_id:
+            db.execute('DELETE FROM "Cliente" WHERE "id" = %s', (creado_id,))
+            db.commit()
 
