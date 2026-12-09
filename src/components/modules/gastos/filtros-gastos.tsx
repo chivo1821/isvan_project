@@ -8,16 +8,23 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { EMPRESAS_GASTOS, VISTAS, enlaceGastos, type FiltrosGastos } from "@/lib/gastos";
 
-export function FiltrosGastosBarra({ filtros }: { filtros: FiltrosGastos }) {
+export function FiltrosGastosBarra({
+  filtros,
+  ocultarResultados = false,
+}: {
+  filtros: FiltrosGastos;
+  ocultarResultados?: boolean;
+}) {
   const router = useRouter();
   const [desde, setDesde] = useState(filtros.desde);
   const [hasta, setHasta] = useState(filtros.hasta);
   const cambio = desde !== filtros.desde || hasta !== filtros.hasta;
+  const vistas = ocultarResultados ? VISTAS.filter((v) => v.valor !== "resultados") : VISTAS;
 
   return (
     <div className="space-y-3">
       <nav aria-label="Vistas" className="flex flex-wrap gap-1.5 border-b border-border pb-3">
-        {VISTAS.map((v) => (
+        {vistas.map((v) => (
           <Button key={v.valor} size="sm" variant={filtros.vista === v.valor ? "secondary" : "ghost"} asChild>
             <Link
               href={enlaceGastos(filtros, { vista: v.valor, categoria: undefined })}

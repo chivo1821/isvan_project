@@ -90,7 +90,19 @@ class Usuario(BaseModel):
 
 # Los valores de los enums de la base (prisma/schema.prisma). Validarlos aca
 # devuelve un 422 claro; si no, un valor raro llegaba hasta Postgres y era un 500.
-RolUsuario = Literal["ADMIN", "DESPACHOS", "APROBADOR", "REPARTIDOR", "VENDEDOR", "COBRANZAS", "SUPERVISOR"]
+RolUsuario = Literal[
+    "ADMIN",
+    "DESPACHOS",
+    "APROBADOR",
+    "REPARTIDOR",
+    "VENDEDOR",
+    "COBRANZAS",
+    "SUPERVISOR",
+    "GASTOS",
+    "FACTURACION",
+    "ALMACENISTA",
+    "CONTADOR",
+]
 TipoVehiculo = Literal["CAMION_REFRIGERADO", "CAMIONETA", "MOTO"]
 EstadoVehiculo = Literal["FUNCIONAL", "EN_MANTENIMIENTO", "FUERA_DE_SERVICIO"]
 
@@ -410,6 +422,10 @@ class ResetPasswordRequest(BaseModel):
 
 class PermisoExcepcionesRequest(BaseModel):
     autoriza: bool
+
+
+class CambiarRolRequest(BaseModel):
+    rol: RolUsuario
 
 
 # ---------- Almacen / flota ----------

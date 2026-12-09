@@ -1,11 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { CheckIcon, XIcon } from "lucide-react";
+import { CheckIcon, ExternalLinkIcon, PaperclipIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
-import { apiPost, mensajeDeError } from "@/lib/api-client";
-import { nombreDocumento, type Pago } from "@/lib/cobranzas";
+import { API_URL, apiGet, apiPost, mensajeDeError } from "@/lib/api-client";
+import { nombreDocumento, type CuentaTesoreriaCobranza, type CuentasTesoreriaResponse, type Pago } from "@/lib/cobranzas";
 import { formatDate, formatUsd } from "@/lib/constants";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,6 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { filtrarMonto } from "@/components/shared/campos-venezuela";
 
@@ -32,6 +33,21 @@ function leerMonto(texto: string): number | null {
   return Number.isFinite(valor) && valor > 0 ? redondear(valor) : null;
 }
 
+function elegirCuentaSugerida(
+  cuentas: CuentaTesoreriaCobranza[],
+  moneda: "VES" | "USD",
+  bancoCodigo: string | null
+): string {
+  if (cuentas.length === 1) return cuentas[0].id;
+  if (bancoCodigo) {
+    const exacta = cuentas.find((c) => c.moneda === moneda && c.bancoCodigo === bancoCodigo);
+    if (exacta) return exacta.id;
+  }
+  const porMoneda = cuentas.filter((c) => c.moneda === moneda);
+  if (porMoneda.length === 1) return porMoneda[0].id;
+  return "";
+}
+
 /** Confirmar que el dinero llegó. Se puede corregir a qué documentos se
  * abona (parte de lo que propuso el cliente); lo no repartido queda a favor. */
 export function VerificarPagoDialog({ pago }: { pago: Pago }) {
@@ -42,6 +58,38 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
   const [abonos, setAbonos] = useState<Record<string, string>>(inicial);
   const [abierto, setAbierto] = useState(false);
   const [guardando, setGuardando] = useState(false);
+  const [cuentasResp, setCuentasResp] = useState<CuentasTesoreriaResponse | null>(null);
+  const [cargandoCuentas, setCargandoCuentas] = useState(false);
+  const [cuentaTesoreriaId, setCuentaTesoreriaId] = useState("");
+
+  const mueveDinero = !["RETENCION", "AJUSTE"].includes(pago.metodo);
+  const requiereCuenta = Boolean(cuentasResp?.moduloBancosActivo && mueveDinero);
+  const monedaPago: "VES" | "USD" = pago.montoBs != null ? "VES" : "USD";
+  const urlComprobante = pago.tieneComprobante ? `${API_URL}/cobranzas/pagos/${pago.id}/comprobante` : null;
+  const esImagen = Boolean(pago.comprobanteTipo?.startsWith("image/"));
+
+  useEffect(() => {
+    if (!abierto) return;
+    let activo = true;
+    setCargandoCuentas(true);
+    apiGet<CuentasTesoreriaResponse>(`/cobranzas/cuentas-tesoreria?empresa=${pago.empresa}`)
+      .then((res) => {
+        if (!activo) return;
+        setCuentasResp(res);
+        setCuentaTesoreriaId(
+          res.moduloBancosActivo && mueveDinero ? elegirCuentaSugerida(res.cuentas, monedaPago, pago.bancoCodigo) : ""
+        );
+      })
+      .catch(() => {
+        if (activo) setCuentasResp({ moduloBancosActivo: false, cuentas: [] });
+      })
+      .finally(() => {
+        if (activo) setCargandoCuentas(false);
+      });
+    return () => {
+      activo = false;
+    };
+  }, [abierto, pago.empresa, pago.bancoCodigo, mueveDinero, monedaPago]);
 
   const abonado = redondear(pendientes.reduce((s, d) => s + (leerMonto(abonos[d.id] ?? "") ?? 0), 0));
   const excede = abonado > pago.montoUsd + 0.01;
@@ -60,14 +108,20 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
   }
 
   async function verificar() {
+    if (requiereCuenta && !cuentaTesoreriaId) return;
     setGuardando(true);
     try {
       await apiPost(`/cobranzas/pagos/${pago.id}/verificar`, {
         aplicaciones: pendientes
           .map((d) => ({ documentoId: d.id, montoUsd: leerMonto(abonos[d.id] ?? "") }))
           .filter((a) => a.montoUsd != null),
+        cuentaTesoreriaId: requiereCuenta ? cuentaTesoreriaId : null,
       });
-      toast.success(`Pago ${pago.numero} verificado`, { description: "Se descontó del saldo del cliente y se le avisó por correo." });
+      toast.success(`Pago ${pago.numero} verificado`, {
+        description: requiereCuenta
+          ? "Se descontó del saldo del cliente e ingresó en Bancos."
+          : "Se descontó del saldo del cliente y se le avisó por correo.",
+      });
       setAbierto(false);
       router.refresh();
     } catch (err) {
@@ -91,7 +145,7 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
           Verificar
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Verificar el pago {pago.numero}</DialogTitle>
           <DialogDescription>
@@ -99,6 +153,60 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
             que no repartas queda a favor del cliente y se aplica a lo que vence primero.
           </DialogDescription>
         </DialogHeader>
+        {urlComprobante && (
+          <div className="space-y-2 rounded-md border border-border bg-muted/20 p-3">
+            <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <PaperclipIcon className="size-3.5" aria-hidden />
+                Comprobante adjunto
+              </span>
+              <a
+                href={urlComprobante}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+              >
+                Abrir en pestaña nueva
+                <ExternalLinkIcon className="size-3" aria-hidden />
+              </a>
+            </div>
+            {esImagen ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={urlComprobante}
+                alt={`Comprobante del pago ${pago.numero}`}
+                className="max-h-56 w-full rounded border border-border bg-background object-contain"
+              />
+            ) : (
+              <Button type="button" variant="outline" size="sm" className="w-full" asChild>
+                <a href={urlComprobante} target="_blank" rel="noopener noreferrer">
+                  <ExternalLinkIcon aria-hidden />
+                  Abrir comprobante
+                </a>
+              </Button>
+            )}
+          </div>
+        )}
+        {requiereCuenta && (
+          <div className="space-y-1.5">
+            <Label htmlFor={`cta-${pago.id}`}>Cuenta de Bancos / Caja receptora *</Label>
+            <Select value={cuentaTesoreriaId} onValueChange={setCuentaTesoreriaId} disabled={cargandoCuentas}>
+              <SelectTrigger id={`cta-${pago.id}`} className="w-full">
+                <SelectValue placeholder={cargandoCuentas ? "Cargando cuentas..." : "Selecciona cuenta receptora"} />
+              </SelectTrigger>
+              <SelectContent>
+                {cuentasResp?.cuentas.map((c) => (
+                  <SelectItem key={c.id} value={c.id}>
+                    {c.nombre} ({c.moneda})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {cuentasResp?.cuentas.length === 0 && (
+              <p className="text-xs text-destructive">No hay cuentas activas en Bancos para {pago.empresa}.</p>
+            )}
+          </div>
+        )}
         <div className="flex items-center justify-between gap-2 text-sm">
           <span>
             Repartido <strong className="tabular-nums">{formatUsd(abonado, 2)}</strong> de{" "}
@@ -147,7 +255,10 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
               Cancelar
             </Button>
           </DialogClose>
-          <Button onClick={verificar} disabled={guardando || excede || Boolean(docExcedido)}>
+          <Button
+            onClick={verificar}
+            disabled={guardando || cargandoCuentas || excede || Boolean(docExcedido) || (requiereCuenta && !cuentaTesoreriaId)}
+          >
             {guardando ? "Verificando..." : "Verificar pago"}
           </Button>
         </DialogFooter>

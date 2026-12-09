@@ -9,15 +9,18 @@ import uuid
 from datetime import date
 from decimal import Decimal
 
+from typing import Any
+
 import openpyxl
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Path, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
+from app.core.auth import requiere_rol
 from app.core.db import get_connection
 from app.core.fechas import ahora_utc, dias_caracas_en_utc
 from app.core.permisos import es_vendedor, requiere_permiso, rutas_del_vendedor
-from app.services import bitacora, cartera, correlativo, empresas, inventario, tareas
+from app.services import bitacora, cartera, correlativo, empresas, forma_libre_pdf, inventario, tareas
 from app.services import ventas as sv
 
 router = APIRouter(prefix="/ventas", tags=["ventas"])
@@ -58,16 +61,38 @@ class Anulacion(BaseModel):
     motivo: str = Field(min_length=3, max_length=300)
 
 
+class DecisionCredito(BaseModel):
+    motivo: str = Field(min_length=3, max_length=300)
+
+
 class Facturacion(BaseModel):
     tipo: str = Field(default="FA", pattern="^(FA|NE)$")
     pagoEnDivisas: bool = False
+    numeroControl: str | None = Field(default=None, max_length=40)
+
+
+class ReintentoEmision(BaseModel):
+    numeroControl: str | None = Field(default=None, max_length=40)
 
 
 class NotaDatos(BaseModel):
     tipo: str = Field(pattern="^(NC|ND)$")
     motivo: str = Field(min_length=3, max_length=300)
     devuelveInventario: bool = False
+    numeroControl: str | None = Field(default=None, max_length=40)
     items: list[Renglon] = Field(min_length=1, max_length=300)
+
+
+class PlantillaFormaLibreDatos(BaseModel):
+    empresaId: str
+    anchoMm: Decimal = Field(default=Decimal("215.90"), ge=Decimal("100"), le=Decimal("350"))
+    altoMm: Decimal = Field(default=Decimal("279.40"), ge=Decimal("100"), le=Decimal("450"))
+    margenSuperiorMm: Decimal = Field(default=Decimal("42.00"), ge=Decimal("0"), le=Decimal("120"))
+    margenInferiorMm: Decimal = Field(default=Decimal("28.00"), ge=Decimal("0"), le=Decimal("120"))
+    margenIzquierdoMm: Decimal = Field(default=Decimal("12.00"), ge=Decimal("0"), le=Decimal("60"))
+    margenDerechoMm: Decimal = Field(default=Decimal("12.00"), ge=Decimal("0"), le=Decimal("60"))
+    imprimirEncabezadoEmpresa: bool = False
+    configuracion: dict[str, Any] = Field(default_factory=dict)
 
 
 def _emitir_en_segundo_plano(fondo: BackgroundTasks) -> None:
@@ -146,12 +171,50 @@ def _demandas_de_pedido(cur, pedido_id: str) -> list[dict]:
     return [_demanda_json(f) for f in cur.fetchall()]
 
 
+def _exigir_admin(usuario: dict) -> None:
+    if usuario.get("rol") != "ADMIN":
+        raise HTTPException(403, "Esta accion es exclusiva de administradores")
+
+
+def _validar_stock_pedido(cur, almacen_id: str, pedido_id: str, items: list[dict]) -> None:
+    por_producto: dict[str, Decimal] = {}
+    nombres: dict[str, str] = {}
+    for it in items:
+        pid = it["productoId"]
+        por_producto[pid] = por_producto.get(pid, Decimal("0")) + Decimal(it["cajas"])
+        nombres[pid] = it["nombre"]
+    if not por_producto:
+        return
+    pids = sorted(por_producto.keys())
+    # Bloqueo determinista de productos (mismo orden que costos_inventario) para evitar sobreventa concurrente
+    cur.execute('SELECT "id" FROM "Producto" WHERE "id" = ANY(%s) ORDER BY "id" FOR UPDATE', (pids,))
+    cur.execute(
+        'SELECT "productoId", COALESCE(SUM("cajas"), 0) AS c FROM "Existencia" '
+        'WHERE "almacenId" = %s AND "productoId" = ANY(%s) GROUP BY 1',
+        (almacen_id, pids),
+    )
+    fisicas = {f["productoId"]: Decimal(f["c"]) for f in cur.fetchall()}
+    reservadas = inventario.reservado(cur, almacen_id, pids, sin_pedido=pedido_id)
+    for pid in pids:
+        cajas = por_producto[pid]
+        hay = fisicas.get(pid, Decimal("0")) - reservadas.get(pid, Decimal("0"))
+        if hay < cajas:
+            raise HTTPException(409, f"No hay existencia suficiente de {nombres[pid]}: hay {hay}")
+
+
 def _pedido_json(pedido: dict, items: list[dict], demandas: list[dict] | None = None) -> dict:
     from app.schemas import en_utc
 
     total = sum((sv.subtotal_item(i["cajas"], i["precioCajaUsd"], i["descuentoPct"]) for i in items), Decimal(0))
     salida = {
-        **{k: (en_utc(v) if k.endswith("En") and v is not None else v) for k, v in pedido.items()},
+        **{
+            k: (
+                en_utc(v)
+                if k.endswith("En") and v is not None
+                else (float(v) if k == "saldoVencidoEvaluadoUsd" and v is not None else v)
+            )
+            for k, v in pedido.items()
+        },
         "subtotalUsd": float(total),
         "items": [
             {"id": i["id"], "productoId": i["productoId"], "codigo": int(i["codigo"]), "nombre": i["nombre"],
@@ -168,15 +231,27 @@ def _pedido_json(pedido: dict, items: list[dict], demandas: list[dict] | None = 
 @router.get("/pedidos")
 def listar_pedidos(
     empresaId: str,
-    estado: str | None = Query(default=None, pattern="^(BORRADOR|CONFIRMADO|FACTURADO|ANULADO)$"),
+    estado: str | None = Query(
+        default=None,
+        pattern="^(BORRADOR|PENDIENTE_REVISION_CREDITO|CONFIRMADO|FACTURADO|RECHAZADO_CREDITO|ANULADO)$",
+    ),
+    paraFacturar: bool = False,
     usuario: dict = Depends(requiere_permiso("ventas.pedidos.ver")),
 ):
     with get_connection() as conn, conn.cursor() as cur:
         empresas.exigir(cur, usuario, empresaId)
         sv.exigir_modulo(cur, empresaId)
+        if paraFacturar and estado is not None and estado != "CONFIRMADO":
+            return []
+        estado_sql = "CONFIRMADO" if paraFacturar else estado
         cur.execute(
             'SELECT p."id", p."numero", p."estado", p."origen", p."creadoEn" AT TIME ZONE \'UTC\' AS "creadoEn", '
-            'c."codigo" AS "clienteCodigo", COALESCE(c."razonSocial", c."nombre") AS "cliente", '
+            'p."confirmadoEn" AT TIME ZONE \'UTC\' AS "confirmadoEn", '
+            'p."aprobacionCreditoEstado", p."aprobacionCreditoMotivo", p."fechaLimiteHeredada", '
+            'p."saldoVencidoEvaluadoUsd", p."motivoAnulacion", '
+            'c."id" AS "clienteId", c."empresa"::text AS "clienteEmpresa", c."codigo" AS "clienteCodigo", '
+            'c."diasCredito", c."limiteCreditoUsd", '
+            'COALESCE(c."razonSocial", c."nombre") AS "cliente", '
             'u."nombre" AS "vendedor", count(i."id") AS "renglones", '
             'COALESCE(SUM(round(i."cajas" * i."precioCajaUsd" * (100 - i."descuentoPct") / 100, 2)), 0) AS "subtotalUsd" '
             'FROM "Pedido" p JOIN "Cliente" c ON c."id" = p."clienteId" LEFT JOIN "Usuario" u ON u."id" = p."vendedorId" '
@@ -184,10 +259,91 @@ def listar_pedidos(
             'WHERE p."empresaId" = %s AND (%s::text IS NULL OR p."estado"::text = %s) '
             'AND (%s::text IS NULL OR p."vendedorId" = %s) '
             'GROUP BY p."id", c."id", u."id" ORDER BY p."creadoEn" DESC LIMIT 500',
-            (empresaId, estado, estado, usuario["id"] if es_vendedor(usuario) else None,
+            (empresaId, estado_sql, estado_sql, usuario["id"] if es_vendedor(usuario) else None,
              usuario["id"] if es_vendedor(usuario) else None),
         )
-        return [{**f, "subtotalUsd": float(f["subtotalUsd"])} for f in cur.fetchall()]
+        filas = cur.fetchall()
+        if not filas:
+            return []
+        p_cartera = cartera.parametros(cur)
+        claves = list({(f["clienteEmpresa"], f["clienteCodigo"]) for f in filas})
+        estados_map = cartera.estados_normalizados(cur, claves, p=p_cartera)
+
+        salida = []
+        for f in filas:
+            cod_norm = cartera.normalizar_codigo(f["clienteCodigo"])
+            est = estados_map.get((f["clienteEmpresa"], cod_norm)) or cartera.EstadoCliente(f["clienteEmpresa"], cod_norm)
+            subtotal_dec = Decimal(f["subtotalUsd"])
+            monto_nuevo = subtotal_dec if f["estado"] in ("BORRADOR", "PENDIENTE_REVISION_CREDITO", "CONFIRMADO") else Decimal("0")
+            limite = Decimal(f["limiteCreditoUsd"]) if f["limiteCreditoUsd"] is not None else None
+            solv = cartera.evaluar_solvencia(est, f["diasCredito"], limite, p_cartera, monto_nuevo_usd=monto_nuevo)
+            solvente_ahora = bool(solv["solvente"])
+            elegible = f["estado"] == "CONFIRMADO" and (
+                solvente_ahora or f["aprobacionCreditoEstado"] == "APROBADO_ADMIN"
+            )
+            if paraFacturar and not elegible:
+                continue
+            salida.append({
+                "id": f["id"],
+                "numero": f["numero"],
+                "estado": f["estado"],
+                "origen": f["origen"],
+                "creadoEn": f["creadoEn"],
+                "confirmadoEn": f["confirmadoEn"],
+                "clienteId": f["clienteId"],
+                "clienteCodigo": f["clienteCodigo"],
+                "cliente": f["cliente"],
+                "vendedor": f["vendedor"],
+                "renglones": f["renglones"],
+                "subtotalUsd": float(subtotal_dec),
+                "aprobacionCreditoEstado": f["aprobacionCreditoEstado"],
+                "aprobacionCreditoMotivo": f["aprobacionCreditoMotivo"],
+                "fechaLimiteHeredada": f["fechaLimiteHeredada"] or solv["fechaLimiteHeredada"],
+                "saldoVencidoEvaluadoUsd": (
+                    float(f["saldoVencidoEvaluadoUsd"])
+                    if f["saldoVencidoEvaluadoUsd"] is not None
+                    else float(solv["vencidoUsd"])
+                ),
+                "solventeAhora": solvente_ahora,
+                "motivoSolvenciaAhora": solv["motivo"],
+                "elegibleParaFacturar": elegible,
+                "motivoAnulacion": f["motivoAnulacion"],
+            })
+        return salida
+
+
+@router.get("/clientes/{cliente_id}/solvencia")
+def ver_solvencia_cliente(
+    cliente_id: str,
+    montoNuevoUsd: Decimal = Query(default=Decimal("0"), ge=0, le=Decimal("10000000")),
+    usuario: dict = Depends(requiere_permiso("ventas.pedidos.ver")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (cliente_id,))
+        cliente = cur.fetchone()
+        if not cliente or cliente.get("organizacionId") != usuario.get("organizacionId", "org-principal"):
+            raise HTTPException(404, "Cliente no encontrado")
+        cur.execute(
+            'SELECT "id" FROM "EmpresaFiscal" WHERE "organizacionId" = %s AND "codigo" = %s',
+            (usuario.get("organizacionId", "org-principal"), cliente["empresa"]),
+        )
+        emp = cur.fetchone()
+        if not emp:
+            raise HTTPException(404, "Empresa no encontrada")
+        empresas.exigir(cur, usuario, emp["id"])
+        if es_vendedor(usuario):
+            suyas = {r for e, r in rutas_del_vendedor(cur, usuario["id"]) if e == cliente["empresa"]}
+            if cliente.get("rutaVenta") not in suyas:
+                raise HTTPException(403, "El cliente no es de tus rutas")
+        solv = cartera.evaluar_solvencia_cliente(
+            cur, cliente["empresa"], cliente["codigo"], monto_nuevo_usd=montoNuevoUsd
+        )
+        return {
+            **solv,
+            "clienteId": cliente["id"],
+            "clienteCodigo": cliente["codigo"],
+            "clienteNombre": cliente.get("razonSocial") or cliente["nombre"],
+        }
 
 
 @router.post("/pedidos", status_code=201)
@@ -397,9 +553,11 @@ def ver_pedido(pedido_id: str, usuario: dict = Depends(requiere_permiso("ventas.
 
 @router.post("/pedidos/{pedido_id}/confirmar")
 def confirmar_pedido(
-    pedido_id: str, forzarCredito: bool = False, usuario: dict = Depends(requiere_permiso("ventas.pedidos.crear"))
+    pedido_id: str, usuario: dict = Depends(requiere_permiso("ventas.pedidos.crear"))
 ):
-    """Revisa credito (deuda vencida y limite) y existencia, y lo reserva."""
+    """Evalua solvencia con reloj heredado y limite de credito. Si el cliente es
+    solvente valida existencia y confirma (reservando stock); si es insolvente
+    pasa a PENDIENTE_REVISION_CREDITO sin reservar stock."""
     with get_connection() as conn, conn.cursor() as cur:
         pedido, items = _pedido(cur, pedido_id, usuario, bloquear=True)
         if pedido["estado"] != "BORRADOR":
@@ -410,25 +568,248 @@ def confirmar_pedido(
         inventario.exigir_almacen_vendible(cur, pedido["almacenId"], status_no_vendible=409)
         cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (pedido["clienteId"],))
         cliente = cur.fetchone()
-        p = cartera.parametros(cur)
-        estado = cartera.estado_cliente(cur, cliente["empresa"], cliente["codigo"], p)
         total = sum((sv.subtotal_item(i["cajas"], i["precioCajaUsd"], i["descuentoPct"]) for i in items), Decimal(0))
-        problemas = []
-        if estado.bloqueado(p):
-            problemas.append(f"tiene deuda vencida por ${estado.vencido_usd(p.hoy):.2f}")
-        if cliente.get("limiteCreditoUsd") is not None and estado.saldo_usd() + total > Decimal(cliente["limiteCreditoUsd"]):
-            problemas.append(f"supera su limite de credito (${Decimal(cliente['limiteCreditoUsd']):.2f})")
-        if problemas and not (forzarCredito and cartera.puede_autorizar_excepciones(usuario)):
-            raise HTTPException(409, "El cliente " + " y ".join(problemas))
-        for it in items:
-            hay = inventario.disponible(cur, pedido["almacenId"], it["productoId"], sin_pedido=pedido_id)
-            if hay < Decimal(it["cajas"]):
-                raise HTTPException(409, f"No hay existencia suficiente de {it['nombre']}: hay {hay}")
+        solvencia = cartera.evaluar_solvencia_cliente(cur, cliente["empresa"], cliente["codigo"], monto_nuevo_usd=total)
+        if not solvencia["solvente"]:
+            cur.execute(
+                'UPDATE "Pedido" SET "estado" = \'PENDIENTE_REVISION_CREDITO\', "confirmadoEn" = NULL, '
+                '"aprobacionCreditoEstado" = \'PENDIENTE\', "aprobacionCreditoPorId" = NULL, '
+                '"aprobacionCreditoEn" = NULL, "aprobacionCreditoMotivo" = %s, '
+                '"saldoVencidoEvaluadoUsd" = %s, "fechaLimiteHeredada" = %s WHERE "id" = %s',
+                (
+                    solvencia["motivo"],
+                    Decimal(str(solvencia["vencidoUsd"])),
+                    solvencia["fechaLimiteHeredada"],
+                    pedido_id,
+                ),
+            )
+            bitacora.registrar(
+                cur,
+                usuario["id"],
+                "Pedido",
+                pedido_id,
+                "solicitar_revision_credito",
+                None,
+                {
+                    "motivo": solvencia["motivo"],
+                    "vencidoUsd": solvencia["vencidoUsd"],
+                    "fechaLimiteHeredada": (
+                        solvencia["fechaLimiteHeredada"].isoformat() if solvencia["fechaLimiteHeredada"] else None
+                    ),
+                },
+            )
+            conn.commit()
+            return {**_pedido_json(*_pedido(cur, pedido_id, usuario)), "solvencia": solvencia}
+
+        _validar_stock_pedido(cur, pedido["almacenId"], pedido_id, items)
         cur.execute(
-            'UPDATE "Pedido" SET "estado" = \'CONFIRMADO\', "confirmadoEn" = %s WHERE "id" = %s', (ahora_utc(), pedido_id)
+            'UPDATE "Pedido" SET "estado" = \'CONFIRMADO\', "confirmadoEn" = %s, '
+            '"aprobacionCreditoEstado" = \'SOLVENTE\', "aprobacionCreditoMotivo" = NULL, '
+            '"saldoVencidoEvaluadoUsd" = %s, "fechaLimiteHeredada" = %s WHERE "id" = %s',
+            (
+                ahora_utc(),
+                Decimal(str(solvencia["vencidoUsd"])),
+                solvencia["fechaLimiteHeredada"],
+                pedido_id,
+            ),
         )
-        bitacora.registrar(cur, usuario["id"], "Pedido", pedido_id, "confirmar", None,
-                           {"forzadoCredito": bool(problemas), "problemas": problemas})
+        bitacora.registrar(
+            cur, usuario["id"], "Pedido", pedido_id, "confirmar", None, {"aprobacionCreditoEstado": "SOLVENTE"}
+        )
+        conn.commit()
+        return {**_pedido_json(*_pedido(cur, pedido_id, usuario)), "solvencia": solvencia}
+
+
+@router.get("/credito/revision")
+def listar_revision_credito(
+    empresaId: str | None = None,
+    usuario: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Lista pedidos en PENDIENTE_REVISION_CREDITO con solvencia en vivo y
+    pagos reportados pendientes por verificar. Exclusivo de ADMIN."""
+    _exigir_admin(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        if empresaId:
+            empresas.exigir(cur, usuario, empresaId)
+            empresa_ids = [empresaId]
+        else:
+            empresa_ids = [e["id"] for e in empresas.del_usuario(cur, usuario)]
+            if not empresa_ids:
+                return []
+        cur.execute(
+            'SELECT p."id", p."numero", p."empresaId", p."almacenId", p."origen", '
+            'p."creadoEn" AT TIME ZONE \'UTC\' AS "creadoEn", p."notas", '
+            'p."aprobacionCreditoEstado", p."aprobacionCreditoMotivo", '
+            'p."saldoVencidoEvaluadoUsd", p."fechaLimiteHeredada", '
+            'ef."codigo" AS "empresaCodigo", ef."razonSocial" AS "empresaNombre", '
+            'a."nombre" AS "almacenNombre", '
+            'c."id" AS "clienteId", c."empresa"::text AS "clienteEmpresa", c."codigo" AS "clienteCodigo", '
+            'c."nombre" AS "clienteNombre", c."razonSocial" AS "clienteRazonSocial", '
+            'c."rifCedula" AS "clienteRif", c."telefono" AS "clienteTelefono", '
+            'c."diasCredito", c."limiteCreditoUsd", '
+            'u."nombre" AS "vendedor", count(i."id") AS "renglones", '
+            'COALESCE(SUM(round(i."cajas" * i."precioCajaUsd" * (100 - i."descuentoPct") / 100, 2)), 0) AS "subtotalUsd" '
+            'FROM "Pedido" p '
+            'JOIN "EmpresaFiscal" ef ON ef."id" = p."empresaId" '
+            'JOIN "Almacen" a ON a."id" = p."almacenId" '
+            'JOIN "Cliente" c ON c."id" = p."clienteId" '
+            'LEFT JOIN "Usuario" u ON u."id" = p."vendedorId" '
+            'LEFT JOIN "PedidoItem" i ON i."pedidoId" = p."id" '
+            'WHERE p."empresaId" = ANY(%s) AND p."estado" = \'PENDIENTE_REVISION_CREDITO\' '
+            'GROUP BY p."id", ef."id", a."id", c."id", u."id" '
+            'ORDER BY p."creadoEn" ASC LIMIT 500',
+            (empresa_ids,),
+        )
+        filas = cur.fetchall()
+        if not filas:
+            return []
+
+        p_cartera = cartera.parametros(cur)
+        claves = list({(f["clienteEmpresa"], f["clienteCodigo"]) for f in filas})
+        estados_map = cartera.estados_normalizados(cur, claves, p=p_cartera)
+
+        # Pagos REPORTADOS por verificar en lote (cero N+1, normalizado sin ceros a la izquierda)
+        claves_norm = sorted({
+            (emp, cartera.normalizar_codigo(cod))
+            for emp, cod in claves
+            if (cod or "").strip()
+        })
+        cur.execute(
+            'SELECT "id", "empresa"::text AS "empresa", "codigoCliente", "numero", "metodo"::text AS "metodo", '
+            '"referencia", "fechaPago", "montoUsd" '
+            'FROM "Pago" '
+            "WHERE \"estado\" = 'REPORTADO' "
+            "AND (\"empresa\"::text, COALESCE(NULLIF(ltrim(\"codigoCliente\", '0'), ''), \"codigoCliente\")) "
+            'IN (SELECT * FROM unnest(%s::text[], %s::text[])) '
+            'ORDER BY "fechaPago" DESC',
+            ([c[0] for c in claves_norm], [c[1] for c in claves_norm]),
+        )
+        pagos_por_cliente: dict[tuple[str, str], list[dict]] = {}
+        for g in cur.fetchall():
+            clave_norm = (g["empresa"], cartera.normalizar_codigo(g["codigoCliente"]))
+            pagos_por_cliente.setdefault(clave_norm, []).append({
+                "id": g["id"],
+                "numero": g["numero"],
+                "metodo": g["metodo"],
+                "referencia": g["referencia"],
+                "fechaPago": g["fechaPago"],
+                "montoUsd": float(g["montoUsd"]),
+            })
+
+        salida = []
+        for f in filas:
+            cod_norm = cartera.normalizar_codigo(f["clienteCodigo"])
+            clave_norm = (f["clienteEmpresa"], cod_norm)
+            est = estados_map.get(clave_norm) or cartera.EstadoCliente(f["clienteEmpresa"], cod_norm)
+            subtotal_dec = Decimal(f["subtotalUsd"])
+            limite = Decimal(f["limiteCreditoUsd"]) if f["limiteCreditoUsd"] is not None else None
+            solv = cartera.evaluar_solvencia(est, f["diasCredito"], limite, p_cartera, monto_nuevo_usd=subtotal_dec)
+            pagos_pend = pagos_por_cliente.get(clave_norm, [])
+            salida.append({
+                "id": f["id"],
+                "numero": f["numero"],
+                "empresaId": f["empresaId"],
+                "empresaCodigo": f["empresaCodigo"],
+                "empresaNombre": f["empresaNombre"],
+                "almacenId": f["almacenId"],
+                "almacenNombre": f["almacenNombre"],
+                "origen": f["origen"],
+                "creadoEn": f["creadoEn"],
+                "notas": f["notas"],
+                "vendedor": f["vendedor"],
+                "renglones": f["renglones"],
+                "subtotalUsd": float(subtotal_dec),
+                "aprobacionCreditoEstado": f["aprobacionCreditoEstado"],
+                "aprobacionCreditoMotivo": f["aprobacionCreditoMotivo"],
+                "saldoVencidoEvaluadoUsd": (
+                    float(f["saldoVencidoEvaluadoUsd"]) if f["saldoVencidoEvaluadoUsd"] is not None else None
+                ),
+                "fechaLimiteHeredada": f["fechaLimiteHeredada"],
+                "cliente": {
+                    "id": f["clienteId"],
+                    "codigo": f["clienteCodigo"],
+                    "nombre": f["clienteRazonSocial"] or f["clienteNombre"],
+                    "rifCedula": f["clienteRif"],
+                    "telefono": f["clienteTelefono"],
+                    "diasCredito": f["diasCredito"],
+                    "limiteCreditoUsd": float(limite) if limite is not None else None,
+                },
+                "solvencia": solv,
+                "pagosPorVerificar": pagos_pend,
+                "pagosPorVerificarUsd": round(sum(p["montoUsd"] for p in pagos_pend), 2),
+            })
+        return salida
+
+
+@router.post("/pedidos/{pedido_id}/aprobar-credito")
+def aprobar_credito_pedido(
+    pedido_id: str,
+    data: DecisionCredito,
+    usuario: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Aprueba por excepcion (solo ADMIN) un pedido bloqueado por solvencia,
+    valida almacen vendible y existencia, y lo pasa a CONFIRMADO."""
+    _exigir_admin(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        pedido, items = _pedido(cur, pedido_id, usuario, bloquear=True)
+        if pedido["estado"] != "PENDIENTE_REVISION_CREDITO":
+            raise HTTPException(409, "Solo se aprueba credito sobre pedidos en revision de credito")
+        if not items:
+            raise HTTPException(409, "El pedido no tiene renglones")
+        sv.exigir_modulo(cur, pedido["empresaId"])
+        inventario.exigir_almacen_vendible(cur, pedido["almacenId"], status_no_vendible=409)
+        _validar_stock_pedido(cur, pedido["almacenId"], pedido_id, items)
+        ahora = ahora_utc()
+        motivo = data.motivo.strip()
+        cur.execute(
+            'UPDATE "Pedido" SET "estado" = \'CONFIRMADO\', "confirmadoEn" = %s, '
+            '"aprobacionCreditoEstado" = \'APROBADO_ADMIN\', "aprobacionCreditoPorId" = %s, '
+            '"aprobacionCreditoEn" = %s, "aprobacionCreditoMotivo" = %s WHERE "id" = %s',
+            (ahora, usuario["id"], ahora, motivo, pedido_id),
+        )
+        bitacora.registrar(
+            cur,
+            usuario["id"],
+            "Pedido",
+            pedido_id,
+            "aprobar_credito",
+            {"estado": "PENDIENTE_REVISION_CREDITO"},
+            {"estado": "CONFIRMADO", "aprobacionCreditoEstado": "APROBADO_ADMIN", "motivo": motivo},
+        )
+        conn.commit()
+        return _pedido_json(*_pedido(cur, pedido_id, usuario))
+
+
+@router.post("/pedidos/{pedido_id}/rechazar-credito")
+def rechazar_credito_pedido(
+    pedido_id: str,
+    data: DecisionCredito,
+    usuario: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Da de baja (solo ADMIN) un pedido bloqueado en revision de credito."""
+    _exigir_admin(usuario)
+    with get_connection() as conn, conn.cursor() as cur:
+        pedido, _ = _pedido(cur, pedido_id, usuario, bloquear=True)
+        if pedido["estado"] != "PENDIENTE_REVISION_CREDITO":
+            raise HTTPException(409, "Solo se rechaza credito sobre pedidos en revision de credito")
+        ahora = ahora_utc()
+        motivo = data.motivo.strip()
+        cur.execute(
+            'UPDATE "Pedido" SET "estado" = \'RECHAZADO_CREDITO\', '
+            '"aprobacionCreditoEstado" = \'RECHAZADO_ADMIN\', "aprobacionCreditoPorId" = %s, '
+            '"aprobacionCreditoEn" = %s, "aprobacionCreditoMotivo" = %s, '
+            '"anuladoEn" = %s, "motivoAnulacion" = %s WHERE "id" = %s',
+            (usuario["id"], ahora, motivo, ahora, motivo, pedido_id),
+        )
+        bitacora.registrar(
+            cur,
+            usuario["id"],
+            "Pedido",
+            pedido_id,
+            "rechazar_credito",
+            {"estado": "PENDIENTE_REVISION_CREDITO"},
+            {"estado": "RECHAZADO_CREDITO", "aprobacionCreditoEstado": "RECHAZADO_ADMIN", "motivo": motivo},
+        )
         conn.commit()
         return _pedido_json(*_pedido(cur, pedido_id, usuario))
 
@@ -437,8 +818,8 @@ def confirmar_pedido(
 def anular_pedido(pedido_id: str, data: Anulacion, usuario: dict = Depends(requiere_permiso("ventas.pedidos.anular"))):
     with get_connection() as conn, conn.cursor() as cur:
         pedido, _ = _pedido(cur, pedido_id, usuario, bloquear=True)
-        if pedido["estado"] not in ("BORRADOR", "CONFIRMADO"):
-            raise HTTPException(409, "Un pedido facturado se corrige con una nota de credito")
+        if pedido["estado"] not in ("BORRADOR", "PENDIENTE_REVISION_CREDITO", "CONFIRMADO"):
+            raise HTTPException(409, "Un pedido facturado o dado de baja no se puede anular")
         cur.execute(
             'UPDATE "Pedido" SET "estado" = \'ANULADO\', "anuladoEn" = %s, "motivoAnulacion" = %s WHERE "id" = %s',
             (ahora_utc(), data.motivo.strip(), pedido_id),
@@ -453,7 +834,9 @@ def facturar_pedido(
     pedido_id: str, data: Facturacion, fondo: BackgroundTasks,
     usuario: dict = Depends(requiere_permiso("ventas.facturar")),
 ):
-    """Crea la FA o NE del pedido confirmado y la manda a emitir."""
+    """Crea la FA o NE del pedido confirmado y la manda a emitir. Si no tiene
+    aprobacion expresa de ADMIN y el cliente perdio solvencia, devuelve el pedido
+    a PENDIENTE_REVISION_CREDITO y bloquea con 409."""
     with get_connection() as conn, conn.cursor() as cur:
         pedido, items = _pedido(cur, pedido_id, usuario, bloquear=True)
         if pedido["estado"] != "CONFIRMADO":
@@ -467,9 +850,40 @@ def facturar_pedido(
         empresa = empresas.exigir(cur, usuario, pedido["empresaId"])
         cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (pedido["clienteId"],))
         cliente = cur.fetchone()
+        if pedido.get("aprobacionCreditoEstado") != "APROBADO_ADMIN":
+            total = sum((sv.subtotal_item(i["cajas"], i["precioCajaUsd"], i["descuentoPct"]) for i in items), Decimal(0))
+            solvencia = cartera.evaluar_solvencia_cliente(
+                cur, cliente["empresa"], cliente["codigo"], monto_nuevo_usd=total
+            )
+            if not solvencia["solvente"]:
+                cur.execute(
+                    'UPDATE "Pedido" SET "estado" = \'PENDIENTE_REVISION_CREDITO\', "confirmadoEn" = NULL, '
+                    '"aprobacionCreditoEstado" = \'PENDIENTE\', "aprobacionCreditoMotivo" = %s, '
+                    '"saldoVencidoEvaluadoUsd" = %s, "fechaLimiteHeredada" = %s WHERE "id" = %s',
+                    (
+                        solvencia["motivo"],
+                        Decimal(str(solvencia["vencidoUsd"])),
+                        solvencia["fechaLimiteHeredada"],
+                        pedido_id,
+                    ),
+                )
+                bitacora.registrar(
+                    cur,
+                    usuario["id"],
+                    "Pedido",
+                    pedido_id,
+                    "bloqueado_al_facturar",
+                    {"estado": "CONFIRMADO"},
+                    {"estado": "PENDIENTE_REVISION_CREDITO", "motivo": solvencia["motivo"]},
+                )
+                conn.commit()
+                raise HTTPException(
+                    409,
+                    "El cliente perdió solvencia: el pedido pasó a revisión de crédito de un administrador",
+                )
         doc_id = sv.crear_documento(
             cur, empresa=empresa, cliente=cliente, tipo=data.tipo, usuario_id=usuario["id"], almacen_id=pedido["almacenId"],
-            pedido_id=pedido_id, pago_en_divisas=data.pagoEnDivisas,
+            pedido_id=pedido_id, pago_en_divisas=data.pagoEnDivisas, numero_control_manual=data.numeroControl,
             renglones=[{"productoId": i["productoId"], "cajas": i["cajas"], "precioCajaUsd": i["precioCajaUsd"],
                         "descuentoPct": i["descuentoPct"]} for i in items],
         )
@@ -532,21 +946,179 @@ def ver_documento(documento_id: str, usuario: dict = Depends(requiere_permiso("v
 
 @router.post("/documentos/{documento_id}/reintentar")
 def reintentar_emision(
-    documento_id: str, fondo: BackgroundTasks, usuario: dict = Depends(requiere_permiso("ventas.facturar"))
+    documento_id: str,
+    fondo: BackgroundTasks,
+    data: ReintentoEmision | None = Body(default=None),
+    usuario: dict = Depends(requiere_permiso("ventas.facturar")),
 ):
     """Un documento RECHAZADO vuelve a borrador para corregir datos (del
-    cliente o la empresa) y pedir la emision de nuevo."""
+    cliente, la empresa o numeroControl Forma Libre) y pedir la emision de nuevo.
+    Si pertenece a un pedido, bloquea Pedido -> DocumentoVenta (mismo orden que
+    facturar_pedido), revalida estado CONFIRMADO, ausencia de otro documento activo
+    y solvencia actual (si no tiene APROBADO_ADMIN)."""
     with get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT "id", "empresaId", "pedidoId" FROM "DocumentoVenta" WHERE "id" = %s', (documento_id,))
+        peek = cur.fetchone()
+        if not peek:
+            raise HTTPException(404, "Documento no encontrado")
+        empresas.exigir(cur, usuario, peek["empresaId"])
+
+        pedido = None
+        items_pedido: list[dict] = []
+        if peek["pedidoId"]:
+            pedido, items_pedido = _pedido(cur, peek["pedidoId"], usuario, bloquear=True)
+
         doc, _ = sv.obtener(cur, documento_id, bloquear=True)
         empresas.exigir(cur, usuario, doc["empresaId"])
         if doc["estado"] != "RECHAZADA":
             raise HTTPException(409, "Solo se reintenta un documento rechazado")
-        cur.execute('UPDATE "DocumentoVenta" SET "estado" = \'BORRADOR\' WHERE "id" = %s', (documento_id,))
+
+        if pedido is not None:
+            if pedido["estado"] != "CONFIRMADO":
+                raise HTTPException(409, "Solo se reintenta un documento cuyo pedido siga confirmado")
+            cur.execute(
+                'SELECT 1 FROM "DocumentoVenta" WHERE "pedidoId" = %s AND "id" <> %s '
+                "AND \"estado\" IN ('BORRADOR', 'EN_EMISION', 'EMITIDA')",
+                (pedido["id"], documento_id),
+            )
+            if cur.fetchone():
+                raise HTTPException(409, "El pedido ya tiene otro documento activo o emitido")
+            if pedido.get("aprobacionCreditoEstado") != "APROBADO_ADMIN":
+                cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (pedido["clienteId"],))
+                cliente = cur.fetchone()
+                total = sum(
+                    (sv.subtotal_item(i["cajas"], i["precioCajaUsd"], i["descuentoPct"]) for i in items_pedido),
+                    Decimal(0),
+                )
+                solvencia = cartera.evaluar_solvencia_cliente(
+                    cur, cliente["empresa"], cliente["codigo"], monto_nuevo_usd=total
+                )
+                if not solvencia["solvente"]:
+                    cur.execute(
+                        'UPDATE "Pedido" SET "estado" = \'PENDIENTE_REVISION_CREDITO\', "confirmadoEn" = NULL, '
+                        '"aprobacionCreditoEstado" = \'PENDIENTE\', "aprobacionCreditoMotivo" = %s, '
+                        '"saldoVencidoEvaluadoUsd" = %s, "fechaLimiteHeredada" = %s WHERE "id" = %s',
+                        (
+                            solvencia["motivo"],
+                            Decimal(str(solvencia["vencidoUsd"])),
+                            solvencia["fechaLimiteHeredada"],
+                            pedido["id"],
+                        ),
+                    )
+                    bitacora.registrar(
+                        cur,
+                        usuario["id"],
+                        "Pedido",
+                        pedido["id"],
+                        "bloqueado_al_reintentar",
+                        {"estado": "CONFIRMADO"},
+                        {"estado": "PENDIENTE_REVISION_CREDITO", "motivo": solvencia["motivo"]},
+                    )
+                    conn.commit()
+                    raise HTTPException(
+                        409,
+                        "El cliente perdió solvencia: el pedido pasó a revisión de crédito de un administrador",
+                    )
+
+        if data is not None and data.numeroControl is not None:
+            control = data.numeroControl.strip() or None
+            cur.execute(
+                'UPDATE "DocumentoVenta" SET "estado" = \'BORRADOR\', "numeroControl" = %s WHERE "id" = %s',
+                (control, documento_id),
+            )
+        else:
+            cur.execute('UPDATE "DocumentoVenta" SET "estado" = \'BORRADOR\' WHERE "id" = %s', (documento_id,))
         cur.execute('DELETE FROM "Tarea" WHERE "claveUnica" = %s AND "estado" <> \'EN_CURSO\'', (f"emitir:{documento_id}",))
         sv.solicitar_emision(cur, documento_id, usuario["id"])
         conn.commit()
     _emitir_en_segundo_plano(fondo)
     return {"ok": True}
+
+
+@router.get("/documentos/{documento_id}/forma-libre.pdf")
+def descargar_forma_libre_pdf(
+    documento_id: str,
+    calibracion: bool = False,
+    usuario: dict = Depends(requiere_permiso("ventas.documentos.ver")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        doc, items = sv.obtener(cur, documento_id)
+        empresa = empresas.exigir(cur, usuario, doc["empresaId"])
+        cur.execute(
+            'SELECT "codigo", "nombre", "direccion", "domicilioFiscal", "telefono", "rifCedula", "razonSocial" '
+            'FROM "Cliente" WHERE "id" = %s',
+            (doc["clienteId"],),
+        )
+        cliente = cur.fetchone() or {}
+        afectado = None
+        if doc["documentoAfectadoId"]:
+            cur.execute('SELECT "id", "tipo", "numero" FROM "DocumentoVenta" WHERE "id" = %s', (doc["documentoAfectadoId"],))
+            afectado = cur.fetchone()
+        plantilla = forma_libre_pdf.obtener_plantilla(cur, doc["empresaId"], doc["tipo"])
+    pdf_bytes = forma_libre_pdf.generar_forma_libre_pdf(
+        sv.documento_json(doc, items),
+        [
+            {**i, "codigoProducto": int(i["codigoProducto"]), "cajas": float(i["cajas"]),
+             "precioCajaUsd": float(i["precioCajaUsd"]), "descuentoPct": float(i["descuentoPct"]),
+             "porcentajeImpuesto": float(i["porcentajeImpuesto"]), "subtotalUsd": float(i["subtotalUsd"])}
+            for i in items
+        ],
+        empresa,
+        cliente,
+        plantilla,
+        afectado=afectado,
+        calibracion=calibracion,
+    )
+    ref = (doc.get("numero") or doc["id"]).replace("/", "-")
+    sufijo = "_calibracion" if calibracion else ""
+    nombre = f"forma_libre_{ref}{sufijo}.pdf"
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{nombre}"'},
+    )
+
+
+@router.get("/plantillas-forma-libre")
+def listar_plantillas_forma_libre(
+    empresaId: str,
+    usuario: dict = Depends(requiere_permiso("empresas.administrar")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresas.exigir(cur, usuario, empresaId)
+        return forma_libre_pdf.listar_plantillas(cur, empresaId)
+
+
+@router.put("/plantillas-forma-libre/{tipo}")
+def guardar_plantilla_forma_libre(
+    data: PlantillaFormaLibreDatos,
+    tipo: str = Path(pattern="^(FA|NE|NC|ND)$"),
+    usuario: dict = Depends(requiere_permiso("empresas.administrar")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa = empresas.exigir(cur, usuario, data.empresaId)
+        plantilla = forma_libre_pdf.guardar_plantilla(cur, empresa, tipo, data.model_dump(), usuario["id"])
+        conn.commit()
+        return plantilla
+
+
+@router.get("/plantillas-forma-libre/{tipo}/prueba.pdf")
+def prueba_plantilla_forma_libre(
+    empresaId: str,
+    tipo: str = Path(pattern="^(FA|NE|NC|ND)$"),
+    calibracion: bool = True,
+    usuario: dict = Depends(requiere_permiso("empresas.administrar")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        empresa = empresas.exigir(cur, usuario, empresaId)
+        plantilla = forma_libre_pdf.obtener_plantilla(cur, empresaId, tipo)
+    pdf_bytes = forma_libre_pdf.generar_prueba_pdf(empresa, tipo, plantilla, calibracion=calibracion)
+    nombre = f"calibracion_forma_libre_{empresa['codigo']}_{tipo}.pdf"
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="{nombre}"'},
+    )
 
 
 @router.post("/documentos/{documento_id}/notas", status_code=201)
@@ -593,6 +1165,7 @@ def crear_nota(
             cur, empresa=empresa, cliente=cliente, tipo=data.tipo, renglones=renglones, usuario_id=usuario["id"],
             almacen_id=afectado["almacenId"], afectado=afectado, motivo=data.motivo.strip(),
             pago_en_divisas=afectado["pagoEnDivisas"], devuelve_inventario=data.devuelveInventario and data.tipo == "NC",
+            numero_control_manual=data.numeroControl,
         )
         sv.solicitar_emision(cur, doc_id, usuario["id"])
         conn.commit()
@@ -658,6 +1231,13 @@ COLUMNAS_LIBRO = [
 ]
 
 
+def _sanitizar_celda_excel(valor: Any) -> Any:
+    if isinstance(valor, str) and valor:
+        if valor[0] in ("=", "+", "-", "@", "\t", "\r", "\n") or valor.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@"):
+            return "'" + valor
+    return valor
+
+
 @router.get("/libro.xlsx")
 def libro_de_ventas_excel(empresaId: str, mes: date, usuario: dict = Depends(requiere_permiso("fiscal.libros"))):
     with get_connection() as conn, conn.cursor() as cur:
@@ -666,10 +1246,11 @@ def libro_de_ventas_excel(empresaId: str, mes: date, usuario: dict = Depends(req
     libro = openpyxl.Workbook()
     hoja = libro.active
     hoja.title = "Libro de ventas"
-    hoja.append([f"Libro de ventas {mes:%m/%Y} — {empresa['razonSocial']} ({empresa.get('rif') or 'sin RIF'})"])
+    titulo = f"Libro de ventas {mes:%m/%Y} — {empresa['razonSocial']} ({empresa.get('rif') or 'sin RIF'})"
+    hoja.append([_sanitizar_celda_excel(titulo)])
     hoja.append([t for _, t in COLUMNAS_LIBRO])
     for f in filas:
-        hoja.append([f[c] for c, _ in COLUMNAS_LIBRO])
+        hoja.append([_sanitizar_celda_excel(f[c]) for c, _ in COLUMNAS_LIBRO])
     if filas:
         hoja.append(["Totales"] + [""] * 6 + [round(sum(f[c] for f in filas), 2) for c, _ in COLUMNAS_LIBRO[7:]])
     datos = io.BytesIO()

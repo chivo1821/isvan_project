@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { AsignarRutasDialog } from "@/components/modules/usuarios/asignar-rutas-dialog";
 import { AsignarVehiculoDialog } from "@/components/modules/usuarios/asignar-vehiculo-dialog";
+import { CambiarRolDialog } from "@/components/modules/usuarios/cambiar-rol-dialog";
 import { PermisoExcepciones } from "@/components/modules/usuarios/permiso-excepciones";
 import { NuevoUsuarioDialog } from "@/components/modules/usuarios/nuevo-usuario-dialog";
 import { RestablecerPasswordDialog } from "@/components/modules/usuarios/restablecer-password-dialog";
@@ -131,6 +132,7 @@ export function UsuariosTable({
                           <AsignarVehiculoDialog usuario={u} vehiculos={vehiculos} onAsignado={reemplazar} />
                         )}
                         {u.rol === "VENDEDOR" && <AsignarRutasDialog usuario={u} />}
+                        {!u.autogestionado && <CambiarRolDialog usuario={u} onCambiado={reemplazar} />}
                         {!u.autogestionado && <RestablecerPasswordDialog usuarioId={u.id} usuarioNombre={u.nombre} />}
                         {(u.rol === "REPARTIDOR" || u.rol === "VENDEDOR") && (
                           <SesionesMovilesDialog usuarioId={u.id} usuarioNombre={u.nombre} />

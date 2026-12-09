@@ -30,7 +30,9 @@ export function PagoCard({ pago, conCliente = true }: { pago: Pago; conCliente?:
             <p className="text-xs text-muted-foreground">
               {pago.reportadoPor
                 ? `Reportado por ${pago.reportadoPor} (${pago.reportadoPorEmail}) el ${formatDateTime(pago.reportadoEn)}`
-                : `Registrado por ${pago.registradoPor ?? "cobranzas"} el ${formatDateTime(pago.reportadoEn)}`}
+                : pago.registradoPorRol === "VENDEDOR"
+                  ? `Reportado por vendedor ${pago.registradoPor ?? ""} el ${formatDateTime(pago.reportadoEn)}`
+                  : `Registrado por ${pago.registradoPor ?? "cobranzas"} el ${formatDateTime(pago.reportadoEn)}`}
             </p>
           </div>
           <div className="text-right">
@@ -49,6 +51,12 @@ export function PagoCard({ pago, conCliente = true }: { pago: Pago; conCliente?:
 
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <StatusBadge label={meta.label} tone={meta.tone} />
+          {pago.registradoPorRol === "VENDEDOR" && (
+            <StatusBadge label={`Reportado por vendedor ${pago.registradoPor ?? ""}`.trim()} tone="info" />
+          )}
+          {pago.cuentaTesoreriaNombre && (
+            <StatusBadge label={`Ingresado en Bancos: ${pago.cuentaTesoreriaNombre}`} tone="success" />
+          )}
           {pago.revisadoEn && pago.revisadoPor && (
             <span className="text-xs text-muted-foreground">
               por {pago.revisadoPor} el {formatDateTime(pago.revisadoEn)}

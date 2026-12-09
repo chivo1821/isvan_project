@@ -119,7 +119,9 @@ export function Topbar({
         {(user.rol === "ADMIN" || user.rol === "DESPACHOS" || user.rol === "APROBADOR") && (
           <IndicadorDevoluciones />
         )}
-        {user.rol !== "REPARTIDOR" && <IndicadorTasaBcv />}
+        {user.rol !== "REPARTIDOR" && user.rol !== "GASTOS" && (
+          <IndicadorTasaBcv puedeActualizar={["ADMIN", "COBRANZAS", "FACTURACION"].includes(user.rol)} />
+        )}
         <UserNav user={user} />
       </div>
     </header>

@@ -107,18 +107,146 @@ export type ClienteFiscal = {
   listaPrecioCodigo: string | null;
 };
 
-export type EstadoPedido = "BORRADOR" | "CONFIRMADO" | "FACTURADO" | "ANULADO";
+export type EstadoPedido =
+  | "BORRADOR"
+  | "PENDIENTE_REVISION_CREDITO"
+  | "CONFIRMADO"
+  | "FACTURADO"
+  | "RECHAZADO_CREDITO"
+  | "ANULADO";
+
+export type AprobacionCreditoEstado = "SOLVENTE" | "PENDIENTE" | "APROBADO_ADMIN" | "RECHAZADO_ADMIN";
+
 export type PedidoResumen = {
   id: string;
   numero: string;
   estado: EstadoPedido;
   origen: string;
   creadoEn: string;
+  confirmadoEn?: string | null;
+  clienteId?: string;
   clienteCodigo: string;
   cliente: string;
   vendedor: string | null;
   renglones: number;
   subtotalUsd: number;
+  aprobacionCreditoEstado?: AprobacionCreditoEstado | null;
+  aprobacionCreditoMotivo?: string | null;
+  fechaLimiteHeredada?: string | null;
+  saldoVencidoEvaluadoUsd?: number | null;
+  solventeAhora?: boolean;
+  motivoSolvenciaAhora?: string | null;
+  elegibleParaFacturar?: boolean;
+  motivoAnulacion?: string | null;
+};
+
+export type SolvenciaCliente = {
+  clienteId?: string;
+  clienteCodigo?: string;
+  clienteNombre?: string;
+  solvente: boolean;
+  bloqueoActivo: boolean;
+  diasCredito: number;
+  limiteCreditoUsd: number | null;
+  saldoUsd: number;
+  saldoPendienteUsd: number;
+  vencidoUsd: number;
+  aFavorUsd: number;
+  montoNuevoUsd: number;
+  saldoProyectadoUsd: number;
+  documentosPendientes: number;
+  fechaAncla: string | null;
+  fechaLimiteHeredada: string | null;
+  diasAtraso: number;
+  vencidoPorPlazo: boolean;
+  excedeLimite: boolean;
+  documentoMasAntiguo: {
+    id: string;
+    tipoDoc: string;
+    numero: string;
+    fecha: string;
+    saldoUsd: number;
+  } | null;
+  motivo: string | null;
+};
+
+export type PagoPorVerificarResumen = {
+  id: string;
+  numero: string;
+  metodo: string;
+  referencia: string | null;
+  fechaPago: string;
+  montoUsd: number;
+};
+
+export type PedidoRevisionCredito = {
+  id: string;
+  numero: string;
+  empresaId: string;
+  empresaCodigo: string;
+  empresaNombre: string;
+  almacenId: string;
+  almacenNombre: string;
+  origen: string;
+  creadoEn: string;
+  notas: string | null;
+  vendedor: string | null;
+  renglones: number;
+  subtotalUsd: number;
+  aprobacionCreditoEstado: AprobacionCreditoEstado | null;
+  aprobacionCreditoMotivo: string | null;
+  saldoVencidoEvaluadoUsd: number | null;
+  fechaLimiteHeredada: string | null;
+  cliente: {
+    id: string;
+    codigo: string;
+    nombre: string;
+    rifCedula: string | null;
+    telefono: string | null;
+    diasCredito: number | null;
+    limiteCreditoUsd: number | null;
+  };
+  solvencia: SolvenciaCliente;
+  pagosPorVerificar: PagoPorVerificarResumen[];
+  pagosPorVerificarUsd: number;
+};
+
+export type BloqueOffset = { dx: number; dy: number };
+
+export type ConfiguracionFormaLibre = {
+  offsetXMm: number;
+  offsetYMm: number;
+  tamanoFuente: number;
+  altoFilaMm: number;
+  mostrarCodigoProducto: boolean;
+  mostrarUnidadesPorCaja: boolean;
+  mostrarDescuento: boolean;
+  mostrarMontosUsd: boolean;
+  mostrarMontosBs: boolean;
+  mostrarTasaBcv: boolean;
+  mostrarFirma: boolean;
+  bloques: {
+    encabezado: BloqueOffset;
+    cliente: BloqueOffset;
+    items: BloqueOffset;
+    totales: BloqueOffset;
+  };
+};
+
+export type PlantillaFormaLibre = {
+  id: string | null;
+  empresaId: string;
+  tipoDocumento: TipoDocumento;
+  anchoMm: number;
+  altoMm: number;
+  margenSuperiorMm: number;
+  margenInferiorMm: number;
+  margenIzquierdoMm: number;
+  margenDerechoMm: number;
+  imprimirEncabezadoEmpresa: boolean;
+  configuracion: ConfiguracionFormaLibre;
+  actualizadoEn: string | null;
+  personalizada: boolean;
 };
 
 export type EstadoDocumento = "BORRADOR" | "EN_EMISION" | "EMITIDA" | "RECHAZADA";

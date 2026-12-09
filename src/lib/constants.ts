@@ -74,6 +74,10 @@ export const INICIO_POR_ROL: Record<RolUsuario, string> = {
   VENDEDOR: "/vendedor",
   COBRANZAS: "/cobranzas",
   SUPERVISOR: "/supervisor",
+  GASTOS: "/gastos",
+  FACTURACION: "/administrativo/pedidos",
+  ALMACENISTA: "/administrativo/inventario",
+  CONTADOR: "/administrativo/libro",
 };
 
 // Los roles que solo entran a ciertas pantallas: fuera de ellas,
@@ -85,6 +89,16 @@ export const MODULOS_POR_ROL: Partial<Record<RolUsuario, string[]>> = {
   VENDEDOR: ["/vendedor"],
   COBRANZAS: ["/cobranzas"],
   SUPERVISOR: ["/supervisor", "/censo"],
+  GASTOS: ["/gastos"],
+  FACTURACION: ["/administrativo/pedidos", "/administrativo/documentos", "/administrativo/catalogo"],
+  ALMACENISTA: ["/administrativo/inventario", "/administrativo/catalogo"],
+  CONTADOR: [
+    "/administrativo/libro",
+    "/administrativo/documentos",
+    "/administrativo/bancos",
+    "/administrativo/inventario",
+    "/gastos",
+  ],
 };
 
 /** Si `ruta` es la pantalla `modulo` o una de las suyas (sin mirar la
@@ -114,6 +128,24 @@ export const ROL_USUARIO_META: Record<RolUsuario, StatusMeta> = {
   VENDEDOR: { label: "Vendedor", tone: "info" },
   COBRANZAS: { label: "Cobranzas", tone: "success" },
   SUPERVISOR: { label: "Supervisor", tone: "neutral" },
+  GASTOS: { label: "Gastos", tone: "warning" },
+  FACTURACION: { label: "Facturación", tone: "info" },
+  ALMACENISTA: { label: "Almacenista", tone: "neutral" },
+  CONTADOR: { label: "Contador", tone: "primary" },
+};
+
+export const ROL_DESCRIPCION: Record<RolUsuario, string> = {
+  ADMIN: "Acceso total al sistema, usuarios, aprobaciones y cifras.",
+  DESPACHOS: "Crea despachos, planifica rutas y gestiona flota.",
+  APROBADOR: "Revisa y aprueba despachos pendientes.",
+  REPARTIDOR: "App de campo para ejecutar rutas asignadas.",
+  VENDEDOR: "App de ventas, visitas, censo y cobranzas propias.",
+  COBRANZAS: "Gestiona cartera, verifica pagos y cuentas del portal.",
+  SUPERVISOR: "Supervisa rendimiento de vendedores y censo.",
+  GASTOS: "Carga, consulta y revierte gastos (sin Estado de resultados).",
+  FACTURACION: "Gestiona pedidos, facturación, documentos y catálogo.",
+  ALMACENISTA: "Controla existencias, ajustes de inventario y catálogo.",
+  CONTADOR: "Solo lectura fiscal: libro, documentos, bancos, inventario y resultados.",
 };
 
 export const TIPO_VEHICULO_META: Record<TipoVehiculo, { label: string }> = {

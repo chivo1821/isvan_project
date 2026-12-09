@@ -16,7 +16,7 @@ from app.core.db import get_connection
 from app.schemas import en_utc
 from app.services import gastos as servicio
 
-router = APIRouter(prefix="/gastos", tags=["gastos"], dependencies=[Depends(requiere_rol("ADMIN"))])
+router = APIRouter(prefix="/gastos", tags=["gastos"])
 
 # El mismo limite del cuerpo de Vercel que el extracto de ventas.
 TAMANO_MAXIMO_BYTES = 4_500_000
@@ -45,7 +45,7 @@ def _leer(cur, archivo: UploadFile, empresa: str | None, moneda: str) -> servici
         raise HTTPException(400, str(e)) from e
 
 
-@router.post("/cargas/preview")
+@router.post("/cargas/preview", dependencies=[Depends(requiere_rol("ADMIN", "GASTOS"))])
 def analizar(
     archivo: UploadFile = File(...),
     empresa: str | None = Form(None),
@@ -64,7 +64,7 @@ def cargar(
     empresa: str | None = Form(None),
     moneda: str = Form("USD"),
     omitirDuplicados: bool = Form(False),
-    usuario: dict = Depends(requiere_rol("ADMIN")),
+    usuario: dict = Depends(requiere_rol("ADMIN", "GASTOS")),
 ):
     """Guarda los gastos: una carga por empresa del archivo."""
     with get_connection() as conn, conn.cursor() as cur:
@@ -122,7 +122,7 @@ def _salida_carga(fila: dict) -> dict:
             "revertidaEn": en_utc(fila["revertidaEn"]) if fila["revertidaEn"] else None}
 
 
-@router.get("/cargas")
+@router.get("/cargas", dependencies=[Depends(requiere_rol("ADMIN", "GASTOS", "CONTADOR"))])
 def cargas(empresa: str | None = Query(None)):
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(
@@ -135,7 +135,7 @@ def cargas(empresa: str | None = Query(None)):
         return [_salida_carga(f) for f in cur.fetchall()]
 
 
-@router.post("/cargas/{carga_id}/revertir")
+@router.post("/cargas/{carga_id}/revertir", dependencies=[Depends(requiere_rol("ADMIN", "GASTOS"))])
 def revertir(carga_id: str):
     """La carga deja de contar; sus gastos se conservan por si hay que
     revisarla."""
@@ -153,7 +153,7 @@ def revertir(carga_id: str):
         return _carga(cur, carga_id)
 
 
-@router.get("")
+@router.get("", dependencies=[Depends(requiere_rol("ADMIN", "GASTOS", "CONTADOR"))])
 def listar(
     desde: date = Query(...),
     hasta: date = Query(...),
@@ -196,7 +196,7 @@ def listar(
             "categorias": categorias, "limite": LIMITE_LISTA}
 
 
-@router.get("/resultados")
+@router.get("/resultados", dependencies=[Depends(requiere_rol("ADMIN", "CONTADOR"))])
 def resultados(
     desde: date = Query(...),
     hasta: date = Query(...),
@@ -208,7 +208,7 @@ def resultados(
         return servicio.resultados(cur, _empresas(empresa), desde, hasta)
 
 
-@router.get("/plantilla")
+@router.get("/plantilla", dependencies=[Depends(requiere_rol("ADMIN", "GASTOS", "CONTADOR"))])
 def plantilla():
     """Un Excel de ejemplo con las columnas que reconoce el lector."""
     libro = openpyxl.Workbook()

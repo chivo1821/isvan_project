@@ -8,7 +8,7 @@ import re
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.core.auth import get_current_user
+from app.core.auth import get_current_user, requiere_rol
 from app.core.db import get_connection
 from app.core.fechas import ahora_utc, hoy_caracas
 from app.core.permisos import permisos_del_usuario, requiere_permiso
@@ -170,7 +170,7 @@ def ver_estado_tasa(usuario: dict = Depends(get_current_user)):
 
 
 @router.post("/tasa/actualizar")
-def refrescar_tasa(usuario: dict = Depends(get_current_user)):
+def refrescar_tasa(usuario: dict = Depends(requiere_rol("ADMIN", "COBRANZAS", "FACTURACION"))):
     """Fuerza la actualizacion de la tasa BCV desde DolarApi + respaldo BCV directo."""
     with get_connection() as conn, conn.cursor() as cur:
         try:

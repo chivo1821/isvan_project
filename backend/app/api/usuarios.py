@@ -9,6 +9,7 @@ from app.schemas import (
     AsignarRutasVentaRequest,
     AsignarVehiculoRequest,
     CambiarPasswordRequest,
+    CambiarRolRequest,
     PermisoExcepcionesRequest,
     ResetPasswordRequest,
     RutaVenta,
@@ -16,6 +17,7 @@ from app.schemas import (
     UsuarioCreate,
     en_utc,
 )
+from app.services import bitacora
 
 router = APIRouter(prefix="/usuarios", tags=["usuarios"])
 
@@ -170,6 +172,61 @@ def permitir_excepciones(usuario_id: str, data: PermisoExcepcionesRequest):
             'UPDATE "Usuario" SET "autorizaExcepciones" = %s WHERE "id" = %s RETURNING *', (data.autoriza, usuario_id)
         )
         actualizado = cur.fetchone()
+        conn.commit()
+        return actualizado
+
+
+@router.patch("/{usuario_id}/rol", response_model=Usuario)
+def cambiar_rol(
+    usuario_id: str,
+    data: CambiarRolRequest,
+    usuario_actual: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Cambia el rol de un usuario (solo ADMIN). Limpia campos dependientes
+    del rol anterior y protege al ultimo administrador activo."""
+    if usuario_actual["id"] == usuario_id and data.rol != "ADMIN":
+        raise HTTPException(400, "No puedes quitarte el rol de administrador")
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT "rol", "autogestionado", "vehiculoAsignadoId", "autorizaExcepciones" '
+            'FROM "Usuario" WHERE "id" = %s FOR UPDATE',
+            (usuario_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Usuario no encontrado")
+        if row["autogestionado"]:
+            raise HTTPException(400, "Un motorizado autogestionado no puede cambiar de rol")
+
+        if row["rol"] == "ADMIN" and data.rol != "ADMIN":
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('Usuario.admin_rol'))")
+            cur.execute(
+                'SELECT COUNT(*) AS "n" FROM "Usuario" WHERE "rol" = \'ADMIN\' AND "activo" = true AND "id" <> %s',
+                (usuario_id,),
+            )
+            if cur.fetchone()["n"] == 0:
+                raise HTTPException(409, "Debe quedar al menos un administrador activo")
+
+        vehiculo_id = row["vehiculoAsignadoId"] if data.rol == "REPARTIDOR" else None
+        autoriza_excepciones = (
+            row["autorizaExcepciones"] if data.rol in ("ADMIN", "APROBADOR", "COBRANZAS") else False
+        )
+        cur.execute(
+            'UPDATE "Usuario" SET "rol" = %s, "vehiculoAsignadoId" = %s, "autorizaExcepciones" = %s '
+            'WHERE "id" = %s RETURNING *',
+            (data.rol, vehiculo_id, autoriza_excepciones, usuario_id),
+        )
+        actualizado = cur.fetchone()
+        bitacora.registrar(
+            cur,
+            usuario_actual["id"],
+            "Usuario",
+            usuario_id,
+            "cambiar_rol",
+            antes={"rol": row["rol"]},
+            despues={"rol": data.rol},
+        )
         conn.commit()
         return actualizado
 

@@ -31,6 +31,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from types import SimpleNamespace
 
+import psycopg
 from fastapi import HTTPException
 from psycopg.types.json import Jsonb
 
@@ -159,12 +160,16 @@ def crear_documento(
     motivo: str | None = None,
     pago_en_divisas: bool = False,
     devuelve_inventario: bool = False,
+    numero_control_manual: str | None = None,
 ) -> str:
     """renglones: [{productoId, cajas, precioCajaUsd, descuentoPct}]."""
     from app.api.catalogo import alicuota_vigente
 
     if not renglones:
         raise HTTPException(400, "El documento no tiene renglones")
+    control_manual = (numero_control_manual or "").strip() or None
+    if control_manual and len(control_manual) > 40:
+        raise HTTPException(400, "El número de control no puede superar 40 caracteres")
     doc_id = f"dv-{uuid.uuid4().hex[:16]}"
     items = []
     for r in renglones:
@@ -182,12 +187,13 @@ def crear_documento(
         })
     totales = calcular_totales(items, None, pago_en_divisas)
     cur.execute(
-        'INSERT INTO "DocumentoVenta" ("id", "organizacionId", "empresaId", "tipo", "pedidoId", "documentoAfectadoId", '
+        'INSERT INTO "DocumentoVenta" ("id", "organizacionId", "empresaId", "tipo", "numeroControl", "pedidoId", "documentoAfectadoId", '
         '"motivo", "devuelveInventario", "clienteId", "almacenId", "pagoEnDivisas", "igtfPorcentaje", '
         '"baseImponibleUsd", "exentoUsd", "ivaUsd", "igtfUsd", "totalUsd", "impuestos", "creadoPorId") '
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         (
-            doc_id, empresa["organizacionId"], empresa["id"], tipo, pedido_id, afectado["id"] if afectado else None,
+            doc_id, empresa["organizacionId"], empresa["id"], tipo, control_manual, pedido_id,
+            afectado["id"] if afectado else None,
             motivo, devuelve_inventario, cliente["id"], almacen_id, pago_en_divisas, totales["igtfPorcentaje"],
             totales["baseImponibleUsd"], totales["exentoUsd"], totales["ivaUsd"], totales["igtfUsd"], totales["totalUsd"],
             Jsonb(totales["impuestos"]), usuario_id,
@@ -262,9 +268,12 @@ def emitir(cur, datos: dict) -> None:
     if not estado_tasa["vigente"]:
         raise emision.EmisorNoDisponible("No hay tasa BCV reciente para emitir")
     emisor = None
+    control_manual = (doc.get("numeroControl") or "").strip() or None
     try:
         with cur.connection.transaction():
             emisor = emision.obtener_emisor()
+            if control_manual and isinstance(emisor, emision.EmisorSimulado):
+                emisor = emision.EmisorFormaLibre()
             tasa = Decimal(str(estado_tasa["tasa"]))
             totales = calcular_totales(items, tasa, doc["pagoEnDivisas"], Decimal(doc["igtfPorcentaje"]) or IGTF_PORCENTAJE)
             numero = correlativo.formatear(doc["tipo"], correlativo.siguiente(cur, doc["empresaId"], doc["tipo"]))
@@ -272,7 +281,14 @@ def emitir(cur, datos: dict) -> None:
             cliente = cur.fetchone()
             hoy = hoy_caracas()
             _mover_inventario(cur, doc, items)
-            respuesta = emisor.emitir({**doc, "numero": numero, "totales": totales, "items": items, "cliente": cliente})
+            respuesta = emisor.emitir({
+                **doc,
+                "numero": numero,
+                "numeroControlManual": control_manual,
+                "totales": totales,
+                "items": items,
+                "cliente": cliente,
+            })
             cur.execute(
                 'UPDATE "DocumentoVenta" SET "estado" = \'EMITIDA\', "numero" = %s, "numeroControl" = %s, '
                 '"fechaEmision" = %s, "vencimiento" = %s, "tasa" = %s, "fechaTasa" = %s, '
@@ -296,6 +312,12 @@ def emitir(cur, datos: dict) -> None:
             _enlazar(cur, emitido, items, cliente)
             bitacora.registrar(cur, doc["creadoPorId"], "DocumentoVenta", doc["id"], "emitido", None,
                                {"numero": numero, "numeroControl": respuesta.get("numeroControl")})
+    except psycopg.errors.UniqueViolation as e:
+        constraint = getattr(getattr(e, "diag", None), "constraint_name", None) or ""
+        if constraint == "DocumentoVenta_empresaId_numeroControl_emitida_key" or "numeroControl" in str(e):
+            _rechazar(cur, doc, "Ese número de control ya fue usado en otro documento emitido", emisor)
+        else:
+            raise
     except emision.EmisionRechazada as e:
         _rechazar(cur, doc, str(e), emisor)
     except inventario.SinExistencia as e:

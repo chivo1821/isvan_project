@@ -1,12 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PlusIcon } from "lucide-react";
 import { toast } from "sonner";
-import { apiPost, mensajeDeError } from "@/lib/api-client";
+import { apiGet, apiPost, mensajeDeError } from "@/lib/api-client";
 import { BANCOS } from "@/lib/bancos";
-import { METODO_PAGO_LABEL, hoyCaracas, type Empresa, type MetodoPago } from "@/lib/cobranzas";
+import {
+  METODO_PAGO_LABEL,
+  hoyCaracas,
+  type CuentaTesoreriaCobranza,
+  type CuentasTesoreriaResponse,
+  type Empresa,
+  type MetodoPago,
+} from "@/lib/cobranzas";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -52,11 +59,49 @@ export function RegistrarPagoDialog({ empresa, codigoCliente, nombre }: { empres
   const [referencia, setReferencia] = useState("");
   const [nota, setNota] = useState("");
   const [guardando, setGuardando] = useState(false);
+  const [cuentasResp, setCuentasResp] = useState<CuentasTesoreriaResponse | null>(null);
+  const [cargandoCuentas, setCargandoCuentas] = useState(false);
+  const [cuentaTesoreriaId, setCuentaTesoreriaId] = useState("");
 
   // Divisas y ajustes van en dólares; pago móvil y transferencia, en bolívares.
   const monedaFija = metodo === "DIVISAS" || metodo === "AJUSTE" ? "USD" : metodo === "PAGO_MOVIL" || metodo === "TRANSFERENCIA" ? "BS" : null;
   const enMoneda = monedaFija ?? moneda;
   const valor = leerMonto(monto);
+  const mueveDinero = metodo !== "RETENCION" && metodo !== "AJUSTE";
+  const requiereCuenta = Boolean(cuentasResp?.moduloBancosActivo && mueveDinero);
+
+  function elegirCuenta(cuentas: CuentaTesoreriaCobranza[], mon: "VES" | "USD", bancoCod: string): string {
+    if (cuentas.length === 1) return cuentas[0].id;
+    if (bancoCod && bancoCod !== SIN_BANCO) {
+      const exacta = cuentas.find((c) => c.moneda === mon && c.bancoCodigo === bancoCod);
+      if (exacta) return exacta.id;
+    }
+    const porMon = cuentas.filter((c) => c.moneda === mon);
+    return porMon.length === 1 ? porMon[0].id : "";
+  }
+
+  useEffect(() => {
+    if (!abierto) return;
+    let activo = true;
+    setCargandoCuentas(true);
+    apiGet<CuentasTesoreriaResponse>(`/cobranzas/cuentas-tesoreria?empresa=${empresa}`)
+      .then((res) => {
+        if (!activo) return;
+        setCuentasResp(res);
+        setCuentaTesoreriaId(
+          res.moduloBancosActivo ? elegirCuenta(res.cuentas, enMoneda === "BS" ? "VES" : "USD", banco) : ""
+        );
+      })
+      .catch(() => {
+        if (activo) setCuentasResp({ moduloBancosActivo: false, cuentas: [] });
+      })
+      .finally(() => {
+        if (activo) setCargandoCuentas(false);
+      });
+    return () => {
+      activo = false;
+    };
+  }, [abierto, empresa]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function reiniciar() {
     setMetodo("EFECTIVO");
@@ -88,6 +133,7 @@ export function RegistrarPagoDialog({ empresa, codigoCliente, nombre }: { empres
         cedulaRif: cedula || null,
         referencia: referencia || null,
         nota: nota || null,
+        cuentaTesoreriaId: requiereCuenta ? cuentaTesoreriaId : null,
       });
       toast.success("Pago registrado", { description: "Quedó verificado y se aplicó a lo que vence primero." });
       setAbierto(false);
@@ -202,6 +248,23 @@ export function RegistrarPagoDialog({ empresa, codigoCliente, nombre }: { empres
             <Label htmlFor="rp-nota">Nota {metodo === "AJUSTE" ? "(obligatoria)" : "(opcional)"}</Label>
             <Textarea id="rp-nota" maxLength={500} value={nota} onChange={(e) => setNota(e.target.value)} />
           </div>
+          {requiereCuenta && (
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label htmlFor="rp-cta-tesoreria">Cuenta de Bancos / Caja receptora *</Label>
+              <Select value={cuentaTesoreriaId} onValueChange={setCuentaTesoreriaId} disabled={cargandoCuentas}>
+                <SelectTrigger id="rp-cta-tesoreria" className="w-full">
+                  <SelectValue placeholder={cargandoCuentas ? "Cargando cuentas..." : "Selecciona cuenta receptora"} />
+                </SelectTrigger>
+                <SelectContent>
+                  {cuentasResp?.cuentas.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>
+                      {c.nombre} ({c.moneda})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
         </div>
         <DialogFooter>
           <DialogClose asChild>
@@ -209,7 +272,16 @@ export function RegistrarPagoDialog({ empresa, codigoCliente, nombre }: { empres
               Cancelar
             </Button>
           </DialogClose>
-          <Button onClick={guardar} disabled={guardando || valor == null || (metodo === "AJUSTE" && !nota.trim())}>
+          <Button
+            onClick={guardar}
+            disabled={
+              guardando ||
+              cargandoCuentas ||
+              valor == null ||
+              (metodo === "AJUSTE" && !nota.trim()) ||
+              (requiereCuenta && !cuentaTesoreriaId)
+            }
+          >
             {guardando ? "Guardando..." : "Registrar"}
           </Button>
         </DialogFooter>

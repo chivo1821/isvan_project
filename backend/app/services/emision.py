@@ -49,10 +49,29 @@ class EmisorSimulado:
         }
 
 
+class EmisorFormaLibre:
+    nombre = "FORMA_LIBRE"
+
+    def emitir(self, documento: dict) -> dict:
+        if not documento.get("numero"):
+            raise EmisionRechazada("El documento no tiene numero")
+        control = (documento.get("numeroControlManual") or documento.get("numeroControl") or "").strip()
+        if not control:
+            raise EmisionRechazada("Debes indicar el número de control preimpreso de la hoja Forma Libre")
+        if len(control) > 40:
+            raise EmisionRechazada("El número de control no puede superar 40 caracteres")
+        return {
+            "numeroControl": control,
+            "modo": "FORMA_LIBRE",
+        }
+
+
 def obtener_emisor():
-    elegido = os.getenv("EMISOR_FISCAL") or ("" if os.getenv("VERCEL") else "simulado")
+    elegido = (os.getenv("EMISOR_FISCAL") or ("" if os.getenv("VERCEL") else "simulado")).strip().lower()
     if elegido == "simulado":
         return EmisorSimulado()
+    if elegido == "forma_libre":
+        return EmisorFormaLibre()
     if not elegido:
         raise EmisorNoConfigurado(
             "No hay imprenta digital configurada en este servidor: no se pueden emitir documentos fiscales"

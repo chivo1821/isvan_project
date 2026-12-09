@@ -2,6 +2,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { AvisoTasa, ModuloApagado, SelectorEmpresa } from "@/components/modules/administrativo/comunes";
 import { NuevoPedido, PedidosTabla } from "@/components/modules/administrativo/pedidos";
 import { apiGet } from "@/lib/api-client";
+import { getUsuarioActual } from "@/lib/session";
 import {
   empresaElegida,
   type EmpresaFiscal,
@@ -12,13 +13,16 @@ import {
 } from "@/lib/administrativo";
 
 export default async function PedidosPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
-  const empresas = await apiGet<EmpresaFiscal[]>("/empresas");
+  const [empresas, usuario] = await Promise.all([
+    apiGet<EmpresaFiscal[]>("/empresas"),
+    getUsuarioActual(),
+  ]);
   const empresa = empresaElegida(empresas, await searchParams);
   if (!empresa) return null;
   const encabezado = (
     <PageHeader
       title="Pedidos"
-      subtitle="Pedidos de los clientes: al confirmarlos se revisa el crédito y se reserva la mercancía; al facturarlos sale la factura o la nota de entrega."
+      subtitle="Pedidos de los clientes: al confirmarlos se evalúa la solvencia y se reserva la mercancía; los insolventes pasan a revisión de crédito de un administrador."
       actions={<SelectorEmpresa empresas={empresas} actual={empresa.id} />}
     />
   );
@@ -27,7 +31,7 @@ export default async function PedidosPage({ searchParams }: { searchParams: Prom
   }
   const [pedidos, almacenes, productos, tasa] = await Promise.all([
     apiGet<PedidoResumen[]>(`/ventas/pedidos?empresaId=${empresa.id}`),
-    apiGet<{ id: string; nombre: string }[]>("/almacenes"),
+    apiGet<{ id: string; nombre: string }[]>("/almacenes?soloVendibles=true"),
     apiGet<Producto[]>(`/catalogo/productos?empresaId=${empresa.id}&soloActivos=true`),
     apiGet<EstadoTasa>("/tasa/estado"),
   ]);
@@ -36,7 +40,7 @@ export default async function PedidosPage({ searchParams }: { searchParams: Prom
       {encabezado}
       <AvisoTasa tasa={tasa} />
       <NuevoPedido empresaId={empresa.id} almacenes={almacenes} productos={productos} />
-      <PedidosTabla pedidos={pedidos} />
+      <PedidosTabla pedidos={pedidos} empresaId={empresa.id} rolActual={usuario?.rol ?? null} />
     </div>
   );
 }
