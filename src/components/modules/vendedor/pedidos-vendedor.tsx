@@ -421,8 +421,11 @@ function NuevoPedidoVendedorDialog({
                         variant="ghost"
                         size="icon"
                         aria-label="Quitar renglón"
-                        disabled={renglones.length === 1}
-                        onClick={() => setRenglones((rs) => rs.filter((_, j) => j !== i))}
+                        onClick={() =>
+                          setRenglones((rs) =>
+                            rs.length > 1 ? rs.filter((_, j) => j !== i) : [{ productoId: "", cajas: "" }]
+                          )
+                        }
                       >
                         <Trash2Icon />
                       </Button>
