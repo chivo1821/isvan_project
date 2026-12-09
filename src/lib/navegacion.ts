@@ -17,6 +17,7 @@ import {
   NavigationIcon,
   PackageIcon,
   SettingsIcon,
+  ShoppingCartIcon,
   TruckIcon,
   WalletIcon,
 } from "lucide-react";
@@ -145,6 +146,7 @@ export const AREAS: Area[] = [
 
   // Los módulos de un solo rol: sus pantallas sueltas, como hasta ahora.
   { id: "mis-despachos", label: "Mis despachos", icon: PackageIcon, roles: ["VENDEDOR"], secciones: [{ label: "Mis despachos", href: "/vendedor" }] },
+  { id: "mis-pedidos-venta", label: "Pedidos", icon: ShoppingCartIcon, roles: ["VENDEDOR"], secciones: [{ label: "Pedidos", href: "/vendedor/pedidos", claves: "tomar pedido ventas catalogo" }] },
   { id: "visitas", label: "Visitas", icon: MapPinCheckIcon, roles: ["VENDEDOR"], secciones: [{ label: "Visitas", href: "/vendedor/visitas" }] },
   { id: "mis-indicadores", label: "Indicadores", icon: BarChart3Icon, roles: ["VENDEDOR"], secciones: [{ label: "Indicadores", href: "/vendedor/indicadores" }] },
   { id: "mi-censo", label: "Censo", icon: ClipboardCheckIcon, roles: ["VENDEDOR"], secciones: [{ label: "Censo", href: "/vendedor/censo" }] },
