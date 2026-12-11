@@ -107,6 +107,7 @@ export type PedidoAgenda = {
   tipoDocumento: string | null;
   estado: string;
   empresa?: "ISVAN" | "TRALOG" | string;
+  clienteId?: string;
   codigoCliente: string;
   cliente: string;
   ciudad: string | null;

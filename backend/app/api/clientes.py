@@ -11,7 +11,7 @@ from app.core.db import get_connection
 from app.core.permisos import es_repartidor, vehiculo_asignado
 from app.core.excel_utils import mapear_columnas, valor_a_texto
 from app.core.ubicacion import filas_con_latitud_truncada, fuera_de_venezuela, sin_ubicacion
-from app.services import censo_correccion
+from app.services import censo_correccion, contacto_vendedor
 from app.schemas import (
     Cliente,
     ClienteCreate,
@@ -71,8 +71,13 @@ def listar_clientes(usuario: dict = Depends(get_current_user)):
             if not vehiculo_id:
                 return []
             cur.execute(f'{_CLIENTES_DE_MI_RUTA} ORDER BY c."nombre"', (vehiculo_id,))
-        else:
-            cur.execute('SELECT * FROM "Cliente" ORDER BY "nombre"')
+            rows = cur.fetchall()
+            contactos = contacto_vendedor.contactos_por_clientes(cur, rows)
+            for c in rows:
+                contacto_vendedor.sanitizar_cliente_para_repartidor(c)
+                c["contactoVendedor"] = contactos.get(c["id"])
+            return rows
+        cur.execute('SELECT * FROM "Cliente" ORDER BY "nombre"')
         return cur.fetchall()
 
 
@@ -154,12 +159,18 @@ def obtener_cliente(cliente_id: str, usuario: dict = Depends(get_current_user)):
             if not vehiculo_id:
                 raise HTTPException(404, "Cliente no encontrado")
             cur.execute(f'{_CLIENTES_DE_MI_RUTA} AND c."id" = %s', (vehiculo_id, cliente_id))
-        else:
-            cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (cliente_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(404, "Cliente no encontrado")
+            contactos = contacto_vendedor.contactos_por_clientes(cur, [row])
+            contacto_vendedor.sanitizar_cliente_para_repartidor(row)
+            row["contactoVendedor"] = contactos.get(row["id"])
+            return row
+        cur.execute('SELECT * FROM "Cliente" WHERE "id" = %s', (cliente_id,))
         row = cur.fetchone()
-    if not row:
-        raise HTTPException(404, "Cliente no encontrado")
-    return row
+        if not row:
+            raise HTTPException(404, "Cliente no encontrado")
+        return row
 
 
 def _crear_cliente_interno(cur, data: ClienteCreate) -> dict:

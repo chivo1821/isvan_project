@@ -5,6 +5,7 @@ import { BikeIcon, CalendarClockIcon, PackageIcon, TruckIcon, UserIcon } from "l
 import { StatusBadge } from "@/components/shared/status-badge";
 import { AvisosRuta, IndicadorAvisos } from "@/components/modules/rutas/avisos-ruta";
 import { BarraCapacidadKg } from "@/components/modules/rutas/barra-capacidad-kg";
+import { MoverDespachoDialog } from "@/components/modules/rutas/mover-despacho-dialog";
 import { ProgramarRutaDialog } from "@/components/modules/rutas/programar-ruta-dialog";
 import { RutaDocumentosPdf } from "@/components/modules/rutas/ruta-documentos-pdf";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -48,6 +49,7 @@ export function RutaAgendaCard({
   // Morocho: un pedido grande en dos motos.
   const apoyo = vehiculos.find((v) => v.id === ruta.vehiculoApoyoId);
   const programable = puedeProgramar && ruta.estado === "PLANIFICADA";
+  const cantidadPendientes = ruta.pedidos.filter((p) => p.estado !== "ENTREGADO").length;
   // Las motos salen en el día, sin hora fija a la vista (pedido del
   // cliente): solo el día, y únicamente cuando hace falta (atrasadas).
   const esMoto = vehiculo?.tipo === "MOTO";
@@ -147,12 +149,37 @@ export function RutaAgendaCard({
       {compacta && <StatusBadge {...ESTADO_RUTA_META[ruta.estado]} />}
 
       {!compacta && ruta.pedidos.length > 0 && (
-        <ol className="space-y-0.5 border-t pt-2 text-xs text-muted-foreground">
+        <ol className="space-y-1.5 border-t pt-2 text-xs text-muted-foreground">
           {ruta.pedidos.map((p, i) => (
-            <li key={p.id}>
-              {i + 1}. <span className="font-medium text-foreground">{documentoDespacho(p)}</span> · cód.{" "}
-              {p.codigoCliente} — <span className="text-foreground">{p.cliente}</span>
-              {p.ciudad ? ` · ${p.ciudad}` : ""}
+            <li key={p.id} className="flex items-start justify-between gap-2">
+              <span className="min-w-0">
+                {i + 1}. <span className="font-medium text-foreground">{documentoDespacho(p)}</span> · cód.{" "}
+                {p.codigoCliente} — <span className="text-foreground">{p.cliente}</span>
+                {p.ciudad ? ` · ${p.ciudad}` : ""}
+              </span>
+              {programable && p.estado !== "ENTREGADO" && (
+                <span className="shrink-0">
+                  <MoverDespachoDialog
+                    despacho={{
+                      id: p.id,
+                      numero: p.numero,
+                      numeroDocumento: p.numeroDocumento,
+                      tipoDocumento: p.tipoDocumento,
+                      clienteNombre: p.cliente,
+                      clienteId: p.clienteId,
+                      pesoKg: p.pesoKg,
+                    }}
+                    rutaOrigen={{
+                      id: ruta.id,
+                      numero: ruta.numero,
+                      origenId: ruta.origenId,
+                      salidaProgramada: ruta.salidaProgramada,
+                      cantidadPendientes,
+                    }}
+                    compacto
+                  />
+                </span>
+              )}
             </li>
           ))}
         </ol>

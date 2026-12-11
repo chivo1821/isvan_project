@@ -494,6 +494,34 @@ class SugerenciaVehiculoRequest(BaseModel):
 Empresa = Literal["ISVAN", "TRALOG"]
 
 
+class ContactoVendedorInfo(BaseModel):
+    ruta: str
+    nombreVendedor: str
+    telefono: str
+
+
+class ContactoVendedorRutaItem(BaseModel):
+    id: str
+    ruta: str
+    nombreVendedor: str
+    telefono: str
+    activo: bool = True
+    actualizadoEn: Instante
+
+
+class ContactoVendedorRutaUpsert(BaseModel):
+    ruta: Annotated[str, Field(min_length=1, max_length=30)]
+    nombreVendedor: Annotated[str, Field(min_length=2, max_length=120)]
+    telefono: Annotated[str, Field(min_length=7, max_length=30)]
+    activo: bool = True
+    crear: bool = False
+
+
+class ContactosRutasResponse(BaseModel):
+    contactos: list[ContactoVendedorRutaItem]
+    rutasSinContacto: list[str] = []
+
+
 class Cliente(BaseModel):
     id: str
     empresa: Empresa
@@ -504,7 +532,7 @@ class Cliente(BaseModel):
     ciudad: str
     lat: Optional[float] = None
     lng: Optional[float] = None
-    telefono: str
+    telefono: Optional[str] = None
     email: Optional[str] = None
     # Ruta comercial (de venta/reparto) del negocio, p.ej. "R-07" — no es la
     # Ruta (viaje) de este sistema. Ver plan_rutas.py.
@@ -519,6 +547,7 @@ class Cliente(BaseModel):
     rutaVenta: Optional[str] = None
     tipoVenta: Optional[str] = None
     listaPrecioCodigo: Optional[str] = None
+    contactoVendedor: Optional[ContactoVendedorInfo] = None
 
 
 class ClienteCreate(BaseModel):
@@ -885,6 +914,50 @@ class RutaProgramacion(BaseModel):
 
 class AgregarDespachosRutaRequest(BaseModel):
     despachoIds: list[str] = Field(min_length=1, max_length=200)
+
+
+class RutaPlanificadaOpcion(BaseModel):
+    id: str
+    numero: str
+    estado: str
+    origenId: str
+    salidaProgramada: Instante
+    vehiculoId: Optional[str] = None
+    vehiculoApoyoId: Optional[str] = None
+    vehiculoPlaca: Optional[str] = None
+    vehiculoTipo: Optional[str] = None
+    conductor: Optional[str] = None
+    pesoKg: float
+    capacidadKg: Optional[float] = None
+    cantidadPedidos: int
+    clientesDistintos: int
+    clienteUnicoId: Optional[str] = None
+    empresas: list[str] = []
+
+
+class RutasPlanificadasResponse(BaseModel):
+    rutas: list[RutaPlanificadaOpcion]
+    vehiculos: list[Vehiculo]
+
+
+class MoverDespachoRutaRequest(BaseModel):
+    modo: Literal["existente", "nueva"]
+    rutaDestinoId: Optional[str] = None
+    salidaProgramada: Optional[SalidaProgramada] = None
+    vehiculoId: Optional[str] = None
+    vehiculoApoyoId: Optional[str] = None
+    motivo: Optional[Annotated[str, Field(max_length=300)]] = None
+
+
+class MoverDespachoRutaResponse(BaseModel):
+    despachoId: str
+    despachoNumero: str
+    rutaOrigenId: str
+    rutaOrigenNumero: str
+    rutaOrigenCancelada: bool
+    guiaImpresaOrigen: bool = False
+    guiaImpresaDestino: bool = False
+    rutaDestino: Ruta
 
 
 class PickingConsolidadoRequest(BaseModel):

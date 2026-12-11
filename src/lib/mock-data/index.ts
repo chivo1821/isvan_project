@@ -94,10 +94,12 @@ export type RutaResumen = {
   id: string;
   numero: string;
   estado: Ruta["estado"];
+  origenId: string;
   vehiculo: Vehiculo | null;
   salidaProgramada: string;
   distanciaTotalKm?: number | null;
   tiempoTotalMin?: number | null;
+  cantidadPendientes: number;
 };
 
 export type DespachoConDetalle = Despacho & {
@@ -122,10 +124,12 @@ function armarDespachoConDetalle(despacho: Despacho, datos: Awaited<ReturnType<t
           id: rutaRaw.id,
           numero: rutaRaw.numero,
           estado: rutaRaw.estado,
+          origenId: rutaRaw.origenId,
           vehiculo: vehiculos.find((v) => v.id === rutaRaw.vehiculoId) ?? null,
           salidaProgramada: rutaRaw.salidaProgramada,
           distanciaTotalKm: rutaRaw.distanciaTotalKm,
           tiempoTotalMin: rutaRaw.tiempoTotalMin,
+          cantidadPendientes: rutaRaw.despachos.filter((d) => d.estado !== "ENTREGADO").length,
         }
       : undefined,
   };

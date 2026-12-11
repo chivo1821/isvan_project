@@ -11,6 +11,7 @@ from app.core.auth import requiere_rol
 from app.core.db import get_connection
 from app.core.permisos import vehiculo_asignado
 from app.schemas import EstadoJornada, LotePosiciones, LoteRecibido, en_utc
+from app.services import contacto_vendedor
 from app.services import jornadas
 from app.services import planificacion as pl
 from app.services import reversos
@@ -76,15 +77,30 @@ def _rutas_movil(cur, rutas: list[dict]) -> list[dict]:
     ids = [r["id"] for r in rutas]
     cur.execute(
         'SELECT d."id", d."rutaId", d."numero", d."numeroDocumento", d."tipoDocumento", d."estado"::text AS "estado", '
-        'd."ordenEnRuta", d."salidaEn", d."tandaSalida", d."llegadaEn", d."entregadoEn", c."codigo", c."nombre", c."direccion", c."ciudad", '
-        'c."telefono", c."lat", c."lng", '
+        'd."ordenEnRuta", d."salidaEn", d."tandaSalida", d."llegadaEn", d."entregadoEn", '
+        'c."id" AS "clienteId", c."empresa"::text AS "empresa", c."codigo", c."nombre", c."direccion", c."ciudad", '
+        'c."lat", c."lng", c."rutaVenta", c."rutaComercial", '
         '(SELECT COALESCE(SUM(i."cantidad" * i."pesoUnitarioKg"), 0) FROM "DespachoItem" i WHERE i."despachoId" = d."id") AS "pesoKg" '
         'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
         'WHERE d."rutaId" = ANY(%s) ORDER BY d."ordenEnRuta" NULLS LAST, d."numero"',
         (ids,),
     )
+    filas = cur.fetchall()
+    contactos = contacto_vendedor.contactos_por_clientes(
+        cur,
+        [
+            {
+                "id": d["clienteId"],
+                "empresa": d["empresa"],
+                "codigo": d["codigo"],
+                "rutaVenta": d["rutaVenta"],
+                "rutaComercial": d["rutaComercial"],
+            }
+            for d in filas
+        ],
+    )
     paradas: dict[str, list] = {i: [] for i in ids}
-    for d in cur.fetchall():
+    for d in filas:
         paradas[d["rutaId"]].append({
             "despachoId": d["id"],
             "numero": d["numero"],
@@ -99,8 +115,9 @@ def _rutas_movil(cur, rutas: list[dict]) -> list[dict]:
             "pesoKg": round(float(d["pesoKg"]), 1),
             "cliente": {
                 "codigo": d["codigo"], "nombre": d["nombre"], "direccion": d["direccion"], "ciudad": d["ciudad"],
-                "telefono": d["telefono"], "lat": d["lat"], "lng": d["lng"],
+                "telefono": None, "lat": d["lat"], "lng": d["lng"],
             },
+            "contactoVendedor": contactos.get(d["clienteId"]),
         })
     vehiculo_ids = sorted({v for r in rutas for v in (r["vehiculoId"], r["vehiculoApoyoId"]) if v})
     cur.execute('SELECT "id", "placa", "tipo"::text AS "tipo" FROM "Vehiculo" WHERE "id" = ANY(%s)', (vehiculo_ids,))

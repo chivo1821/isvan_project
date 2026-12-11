@@ -5,6 +5,7 @@ import { PageHeader } from "@/components/layout/page-header";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { AvisosRuta } from "@/components/modules/rutas/avisos-ruta";
 import { BarraCapacidadKg } from "@/components/modules/rutas/barra-capacidad-kg";
+import { MoverDespachoDialog } from "@/components/modules/rutas/mover-despacho-dialog";
 import { ProgramarRutaDialog } from "@/components/modules/rutas/programar-ruta-dialog";
 import { RecalcularRutaButton } from "@/components/modules/rutas/recalcular-ruta-button";
 import { ReversarDialog } from "@/components/modules/rutas/reversar-dialog";
@@ -52,6 +53,7 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
     : null;
   const puedeReversar = esCoordinador && rutaActiva && pendientes.length > 0;
   const reversada = ruta.estado === "CANCELADA" && ruta.canceladaEn;
+  const canceladaConReverso = Boolean(ruta.despachosAlCancelar && ruta.despachosAlCancelar.length > 0);
   // Reprogramar y asignar vehículo: solo mientras no salió, y solo quien
   // arma rutas (la API exige DESPACHOS; ADMIN siempre pasa).
   const puedeProgramar =
@@ -150,7 +152,8 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
             <Undo2Icon className="mt-0.5 size-4 shrink-0 text-destructive" />
             <div className="space-y-1">
               <p className="font-medium text-foreground">
-                Ruta reversada el {formatDateTime(ruta.canceladaEn!)}
+                {canceladaConReverso ? "Ruta reversada el " : "Ruta cancelada el "}
+                {formatDateTime(ruta.canceladaEn!)}
                 {ruta.canceladaPor ? ` por ${ruta.canceladaPor.nombre}` : ""}
               </p>
               {ruta.motivoCancelacion && <p className="text-muted-foreground">Motivo: {ruta.motivoCancelacion}</p>}
@@ -178,7 +181,9 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
             <Card>
               <CardContent className="flex h-[28rem] items-center justify-center text-center text-sm text-muted-foreground">
                 {reversada
-                  ? "La ruta fue reversada: ya no tiene trazado ni paradas."
+                  ? canceladaConReverso
+                    ? "La ruta fue reversada: ya no tiene trazado ni paradas."
+                    : "La ruta fue cancelada: ya no tiene trazado ni paradas."
                   : "Esta ruta todavía no tiene trazado calculado."}
               </CardContent>
             </Card>
@@ -221,19 +226,41 @@ export default async function RutaDetallePage({ params }: PageProps<"/rutas/[id]
                   <StatusBadge {...(esMoto ? estadoDeParada(d, { esMoto: true }) : ESTADO_DESPACHO_META[d.estado])} />
                 </div>
                 {esCoordinador && rutaActiva && d.estado !== "ENTREGADO" && (
-                  <ReversarDialog
-                    endpoint={`/despachos/${d.id}/reversar`}
-                    boton="Sacar de la ruta"
-                    titulo={`Sacar ${d.numero} de la ruta ${ruta.numero}`}
-                    descripcion={
-                      <>
-                        {d.destinoCliente.nombre}: el despacho vuelve a «Aprobado» sin ruta, para otro viaje.
-                        {pendientes.length === 1 && " Es el último sin entregar, así que la ruta se cierra."}
-                      </>
-                    }
-                    placeholder="Ej.: el cliente pidió cambiar el día de entrega"
-                    exito={{ titulo: `${d.numero} salió de la ruta ${ruta.numero}`, descripcion: "Volvió a «Aprobado»." }}
-                  />
+                  <div className="flex flex-wrap items-center gap-2">
+                    {ruta.estado === "PLANIFICADA" && (
+                      <MoverDespachoDialog
+                        despacho={{
+                          id: d.id,
+                          numero: d.numero,
+                          numeroDocumento: d.numeroDocumento,
+                          tipoDocumento: d.tipoDocumento,
+                          clienteNombre: d.destinoCliente.nombre,
+                          clienteId: d.destinoClienteId,
+                          pesoKg: d.items.reduce((s, i) => s + i.cantidad * i.pesoUnitarioKg, 0),
+                        }}
+                        rutaOrigen={{
+                          id: ruta.id,
+                          numero: ruta.numero,
+                          origenId: ruta.origenId,
+                          salidaProgramada: ruta.salidaProgramada,
+                          cantidadPendientes: pendientes.length,
+                        }}
+                      />
+                    )}
+                    <ReversarDialog
+                      endpoint={`/despachos/${d.id}/reversar`}
+                      boton="Sacar de la ruta"
+                      titulo={`Sacar ${d.numero} de la ruta ${ruta.numero}`}
+                      descripcion={
+                        <>
+                          {d.destinoCliente.nombre}: el despacho vuelve a «Aprobado» sin ruta, para otro viaje.
+                          {pendientes.length === 1 && " Es el último sin entregar, así que la ruta se cierra."}
+                        </>
+                      }
+                      placeholder="Ej.: el cliente pidió cambiar el día de entrega"
+                      exito={{ titulo: `${d.numero} salió de la ruta ${ruta.numero}`, descripcion: "Volvió a «Aprobado»." }}
+                    />
+                  </div>
                 )}
               </div>
             ))}

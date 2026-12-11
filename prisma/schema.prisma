@@ -205,9 +205,10 @@ model Usuario {
   permisosExtra         UsuarioPermiso[]
   cargasGasto           GastoCarga[]
   // App movil: las jornadas de campo y la ultima posicion conocida.
-  jornadas              Jornada[]
-  ultimaPosicion        UltimaPosicion?
-  demandasNoAtendidas   DemandaNoAtendida[]      @relation("DemandaNoAtendidaVendedor")
+  jornadas                  Jornada[]
+  ultimaPosicion            UltimaPosicion?
+  demandasNoAtendidas       DemandaNoAtendida[]      @relation("DemandaNoAtendidaVendedor")
+  contactosRutaActualizados ContactoVendedorRuta[]   @relation("ContactosRutaActualizados")
 }
 
 // Sesiones respaldadas en BD (no JWT): revocar una sesion es borrar la fila,
@@ -2219,4 +2220,21 @@ model ClasificacionDevolucionVenta {
   @@unique([empresa, codTipoDoc, numDoc])
   @@index([empresa, areaImputableId])
   @@index([motivoId])
+}
+
+// ---------- Contactos de vendedores por ruta ----------
+
+model ContactoVendedorRuta {
+  id               String   @id @default(cuid())
+  organizacionId   String   @default("org-principal")
+  ruta             String // Codigo canonico: "R1".."R9", "11", "10", "12", "77", etc.
+  nombreVendedor   String
+  telefono         String // Formato normalizado para marcar, ej. "04126247157"
+  activo           Boolean  @default(true)
+  actualizadoPorId String?
+  actualizadoPor   Usuario? @relation("ContactosRutaActualizados", fields: [actualizadoPorId], references: [id], onDelete: SetNull)
+  actualizadoEn    DateTime @default(now())
+
+  @@unique([organizacionId, ruta])
+  @@index([organizacionId])
 }

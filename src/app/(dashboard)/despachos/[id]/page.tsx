@@ -12,6 +12,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { DespachoItemCantidad } from "@/components/modules/despachos/despacho-item-cantidad";
+import { MoverDespachoDialog } from "@/components/modules/rutas/mover-despacho-dialog";
 import { ReversarDialog } from "@/components/modules/rutas/reversar-dialog";
 import { apiGet } from "@/lib/api-client";
 import {
@@ -58,6 +59,26 @@ export default async function DespachoDetallePage({ params }: PageProps<"/despac
         subtitle={`${documentoDespacho(despacho)} · creado el ${formatDateTime(despacho.fechaCreacion)} por ${despacho.creadoPor.nombre}`}
         actions={
           <div className="flex flex-wrap items-center gap-3">
+            {puedeReversar && despacho.ruta?.estado === "PLANIFICADA" && (
+              <MoverDespachoDialog
+                despacho={{
+                  id: despacho.id,
+                  numero: despacho.numero,
+                  numeroDocumento: despacho.numeroDocumento,
+                  tipoDocumento: despacho.tipoDocumento,
+                  clienteNombre: despacho.destinoCliente.nombre,
+                  clienteId: despacho.destinoClienteId,
+                  pesoKg: despacho.items.reduce((s, i) => s + i.cantidad * i.pesoUnitarioKg, 0),
+                }}
+                rutaOrigen={{
+                  id: despacho.ruta.id,
+                  numero: despacho.ruta.numero,
+                  origenId: despacho.ruta.origenId,
+                  salidaProgramada: despacho.ruta.salidaProgramada,
+                  cantidadPendientes: despacho.ruta.cantidadPendientes,
+                }}
+              />
+            )}
             {puedeReversar && despacho.ruta && (
               <ReversarDialog
                 endpoint={`/despachos/${despacho.id}/reversar`}
