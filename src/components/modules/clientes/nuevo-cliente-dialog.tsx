@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RifCedulaInput, validarRifCedula } from "@/components/shared/rif-cedula-input";
 import {
   Select,
   SelectContent,
@@ -45,7 +46,12 @@ const clienteSchema = z.object({
   telefono: z.string().min(1, "El teléfono es obligatorio"),
   email: z.union([z.email("Ingresa un email válido"), z.literal("")]).optional(),
   rutaComercial: z.string().optional(),
-  rifCedula: z.string().optional(),
+  rifCedula: z
+    .string()
+    .optional()
+    .refine((v) => !validarRifCedula(v), {
+      message: "Debe tener entre 8 y 9 dígitos (ej. J-12345678-9 o V-12345678)",
+    }),
   razonSocial: z.string().optional(),
   domicilioFiscal: z.string().optional(),
   listaPrecioCodigo: z.string().optional(),
@@ -267,7 +273,18 @@ export function NuevoClienteDialog({
 
                 <div className="space-y-1.5">
                   <Label htmlFor="rifCedula">RIF o cédula</Label>
-                  <Input id="rifCedula" placeholder="J-12345678-9" {...register("rifCedula")} />
+                  <Controller
+                    control={control}
+                    name="rifCedula"
+                    render={({ field }) => (
+                      <RifCedulaInput
+                        id="rifCedula"
+                        value={field.value ?? ""}
+                        onChange={field.onChange}
+                      />
+                    )}
+                  />
+                  {errors.rifCedula && <p className="text-xs text-destructive">{errors.rifCedula.message}</p>}
                 </div>
                 <div className="space-y-1.5">
                   <Label htmlFor="razonSocial">Razón social fiscal</Label>

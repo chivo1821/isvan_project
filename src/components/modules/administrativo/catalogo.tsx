@@ -21,6 +21,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { RifCedulaInput, validarRifCedula } from "@/components/shared/rif-cedula-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { API_URL, apiGet, apiPost, apiPostForm, apiPut, mensajeDeError } from "@/lib/api-client";
@@ -1051,7 +1052,12 @@ function FichaDialog({
   };
   const [d, setD] = useState(inicial);
   const cambiar = (c: string, v: unknown) => setD((x) => ({ ...x, [c]: v }));
+  const errorRif = validarRifCedula(d.rifCedula);
   async function guardar() {
+    if (errorRif) {
+      toast.error("RIF o cédula inválido", { description: errorRif });
+      return;
+    }
     try {
       await apiPut(`/catalogo/clientes/${cliente.id}/ficha`, {
         ...d,
@@ -1089,7 +1095,14 @@ function FichaDialog({
           <DialogTitle>Ficha fiscal de {cliente.nombre}</DialogTitle>
         </DialogHeader>
         <div className="grid gap-3 sm:grid-cols-2">
-          {campo("rifCedula", "RIF o cédula")}
+          <div className="space-y-1.5">
+            <Label htmlFor="f-rifCedula">RIF o cédula</Label>
+            <RifCedulaInput
+              id="f-rifCedula"
+              value={d.rifCedula}
+              onChange={(v) => cambiar("rifCedula", v)}
+            />
+          </div>
           {campo("razonSocial", "Razón social")}
           {campo("domicilioFiscal", "Domicilio fiscal")}
           {campo("limiteCreditoUsd", "Límite de crédito (USD)")}
@@ -1134,7 +1147,9 @@ function FichaDialog({
           <Button variant="outline" onClick={() => setAbierto(false)}>
             Cancelar
           </Button>
-          <Button onClick={guardar}>Guardar</Button>
+          <Button onClick={guardar} disabled={Boolean(errorRif)}>
+            Guardar
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

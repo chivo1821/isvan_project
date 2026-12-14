@@ -168,14 +168,25 @@ def _validar_config_lista(base_costo: str, metodo_margen: str, margen_objetivo: 
 
 
 def normalizar_rif_cedula(valor: str | None) -> str | None:
-    """RIF (J-12345678-9) o cedula (V-12345678). None si viene vacio."""
+    """RIF (J-12345678-9, 9 digitos) o cedula (V-12345678, 8 digitos). None si viene vacio."""
     if not valor or not valor.strip():
         return None
     limpio = valor.strip().upper().replace(" ", "").replace(".", "")
-    m = re.fullmatch(r"([VEJPGC])-?(\d{6,9})(?:-?(\d))?", limpio)
+    m = re.fullmatch(r"([VEJPGC])-?([0-9-]+)", limpio)
     if not m:
-        raise HTTPException(400, "El RIF o cedula debe tener la forma J-12345678-9 o V-12345678")
-    return f"{m[1]}-{m[2]}" + (f"-{m[3]}" if m[3] else "")
+        raise HTTPException(
+            400,
+            "El RIF o cedula debe tener prefijo (J, V, E, G, P o C) y entre 8 y 9 digitos (ej. J-12345678-9 o V-12345678)",
+        )
+    digitos = m[2].replace("-", "")
+    if not (8 <= len(digitos) <= 9):
+        raise HTTPException(
+            400,
+            "El RIF o cedula debe tener entre 8 y 9 digitos (ej. J-12345678-9 o V-12345678)",
+        )
+    if len(digitos) == 9:
+        return f"{m[1]}-{digitos[:8]}-{digitos[8]}"
+    return f"{m[1]}-{digitos}"
 
 
 # ---------- Impuestos ----------

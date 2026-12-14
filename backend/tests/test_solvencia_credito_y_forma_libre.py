@@ -875,3 +875,20 @@ def test_crear_cliente_con_ficha_fiscal_completa(entorno_ventas, db):
             db.execute('DELETE FROM "Cliente" WHERE "id" = %s', (creado_id,))
             db.commit()
 
+
+def test_normalizar_rif_cedula_8_a_9_digitos():
+    from fastapi import HTTPException
+    from app.api.catalogo import normalizar_rif_cedula
+
+    assert normalizar_rif_cedula(None) is None
+    assert normalizar_rif_cedula("   ") is None
+    assert normalizar_rif_cedula("v 12.345.678") == "V-12345678"
+    assert normalizar_rif_cedula("j123456789") == "J-12345678-9"
+    assert normalizar_rif_cedula("J-12345678-9") == "J-12345678-9"
+
+    for invalido in ("J-1234567", "V-1234567", "J-1234567890", "5165168549849513", "X-12345678"):
+        with pytest.raises(HTTPException) as exc:
+            normalizar_rif_cedula(invalido)
+        assert exc.value.status_code == 400
+
+
