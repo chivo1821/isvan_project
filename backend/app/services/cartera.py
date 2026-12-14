@@ -335,6 +335,199 @@ def estado_cliente(cur, empresa: str, codigo: str, p: Parametros | None = None) 
     return estados(cur, [(empresa, codigo)], p=p).get((empresa, codigo)) or EstadoCliente(empresa, codigo)
 
 
+def normalizar_codigo(codigo: str) -> str:
+    s = (codigo or "").strip()
+    return s.lstrip("0") or s
+
+
+def _filtro_normalizado(claves: list[Clave], alias: str = "") -> tuple[str, dict]:
+    if not claves:
+        return "false", {}
+    pre = f"{alias}." if alias else ""
+    expr = f"COALESCE(NULLIF(ltrim({pre}\"codigoCliente\", '0'), ''), {pre}\"codigoCliente\")"
+    return (
+        f'({pre}"empresa"::text, {expr}) IN (SELECT * FROM unnest(%(empresas)s::text[], %(codigos)s::text[]))',
+        {"empresas": [c[0] for c in claves], "codigos": [c[1] for c in claves]},
+    )
+
+
+def _cargar_normalizado(cur, claves: list[Clave]) -> tuple[list, list, list]:
+    filtro, params = _filtro_normalizado(claves)
+    cur.execute(
+        'SELECT "id", "empresa"::text AS "empresa", "codigoCliente", "tipoDoc", "numero", "fecha", "vencimiento", '
+        f'"montoUsd", "montoBs" FROM "DocumentoCobro" WHERE "vigente" AND {filtro}',
+        params,
+    )
+    documentos = cur.fetchall()
+    cur.execute(
+        'SELECT "id", "empresa"::text AS "empresa", "codigoCliente", "montoUsd" FROM "Pago" '
+        f"WHERE \"estado\" = 'VERIFICADO' AND {filtro}",
+        params,
+    )
+    pagos = cur.fetchall()
+    filtro_a, params_a = _filtro_normalizado(claves, "p")
+    cur.execute(
+        'SELECT a."pagoId", a."documentoId", a."montoUsd" FROM "PagoAplicacion" a JOIN "Pago" p ON p."id" = a."pagoId" '
+        f"WHERE p.\"estado\" = 'VERIFICADO' AND {filtro_a}",
+        params_a,
+    )
+    return documentos, pagos, cur.fetchall()
+
+
+def estados_normalizados(cur, claves: list[Clave], p: Parametros | None = None) -> dict[Clave, EstadoCliente]:
+    """Carga y calcula la cartera consolidando codigos con cualquier padding de
+    ceros a la izquierda (el extracto usa ltrim y el sistema administrativo puede
+    guardar el codigo con ceros)."""
+    if not claves:
+        return {}
+    norm_claves = sorted({(emp, normalizar_codigo(cod)) for emp, cod in claves if (cod or "").strip()})
+    if not norm_claves:
+        return {}
+    p = p or parametros(cur)
+    docs_raw, pagos_raw, apps = _cargar_normalizado(cur, norm_claves)
+    docs = [{**d, "codigoCliente": normalizar_codigo(d["codigoCliente"])} for d in docs_raw]
+    pagos = [{**g, "codigoCliente": normalizar_codigo(g["codigoCliente"])} for g in pagos_raw]
+    return calcular(docs, pagos, apps, p)
+
+
+def estado_cliente_normalizado(cur, empresa: str, codigo: str, p: Parametros | None = None) -> EstadoCliente:
+    cod_norm = normalizar_codigo(codigo)
+    return estados_normalizados(cur, [(empresa, cod_norm)], p=p).get((empresa, cod_norm)) or EstadoCliente(
+        empresa, cod_norm
+    )
+
+
+def evaluar_solvencia(
+    estado: EstadoCliente,
+    dias_credito: int | None,
+    limite_credito_usd: Decimal | None,
+    p: Parametros,
+    monto_nuevo_usd: Decimal = CERO,
+) -> dict:
+    """Evalua solvencia del cliente bajo la regla de Reloj Heredado:
+
+    - Si no hay bloqueo activo (sin fecha de inicio de cartera): siempre solvente.
+    - Si hay documentos cargo pendientes (saldoUsd > 0 tras pagos VERIFICADOS y
+      NC/DV/DN en FIFO), el documento mas antiguo fija `fechaAncla` y todos los
+      pedidos nuevos heredan `fechaLimiteHeredada = fechaAncla + dias`.
+    - Se bloquea si `p.hoy > fechaLimiteHeredada` o si `saldo + monto_nuevo > limite`.
+    """
+    monto_nuevo = Decimal(monto_nuevo_usd or CERO)
+    limite = Decimal(limite_credito_usd) if limite_credito_usd is not None else None
+    dias = int(dias_credito) if dias_credito is not None else p.tolerancia
+    pendientes = estado.pendientes()
+    saldo_actual = estado.saldo_usd()
+    saldo_pendiente = sum((d.saldoUsd for d in pendientes), CERO)
+    a_favor = estado.aFavorUsd
+    saldo_proyectado = saldo_actual + monto_nuevo
+
+    if not p.bloqueo_activo:
+        return {
+            "solvente": True,
+            "bloqueoActivo": False,
+            "diasCredito": dias,
+            "limiteCreditoUsd": float(redondear(limite)) if limite is not None else None,
+            "saldoUsd": float(redondear(saldo_actual)),
+            "saldoPendienteUsd": float(redondear(saldo_pendiente)),
+            "vencidoUsd": 0.0,
+            "aFavorUsd": float(redondear(a_favor)),
+            "montoNuevoUsd": float(redondear(monto_nuevo)),
+            "saldoProyectadoUsd": float(redondear(saldo_proyectado)),
+            "documentosPendientes": len(pendientes),
+            "fechaAncla": None,
+            "fechaLimiteHeredada": None,
+            "diasAtraso": 0,
+            "vencidoPorPlazo": False,
+            "excedeLimite": False,
+            "documentoMasAntiguo": None,
+            "motivo": None,
+        }
+
+    doc_ancla = min(pendientes, key=lambda d: (d.fecha, d.numero)) if pendientes else None
+    if doc_ancla is not None:
+        fecha_ancla: date | None = doc_ancla.fecha
+        fecha_limite_heredada: date | None = fecha_ancla + timedelta(days=dias)
+        vencido_por_plazo = p.hoy > fecha_limite_heredada
+        dias_atraso = max(0, (p.hoy - fecha_limite_heredada).days)
+        saldo_vencido = saldo_pendiente if vencido_por_plazo else CERO
+        doc_ancla_dict = {
+            "id": doc_ancla.id,
+            "tipoDoc": doc_ancla.tipoDoc,
+            "numero": doc_ancla.numero,
+            "fecha": doc_ancla.fecha,
+            "saldoUsd": float(redondear(doc_ancla.saldoUsd)),
+        }
+    else:
+        fecha_ancla = None
+        fecha_limite_heredada = None
+        vencido_por_plazo = False
+        dias_atraso = 0
+        saldo_vencido = CERO
+        doc_ancla_dict = None
+
+    excede_limite = limite is not None and saldo_proyectado > limite
+    solvente = (not vencido_por_plazo) and (not excede_limite)
+
+    problemas: list[str] = []
+    if vencido_por_plazo and doc_ancla is not None and fecha_ancla is not None and fecha_limite_heredada is not None:
+        problemas.append(
+            f"Deuda vencida (${redondear(saldo_vencido):.2f}) desde {doc_ancla.tipoDoc} {doc_ancla.numero} "
+            f"del {fecha_ancla.isoformat()} (límite {fecha_limite_heredada.isoformat()}, "
+            f"{dias_atraso} día(s) de atraso)"
+        )
+    if excede_limite and limite is not None:
+        problemas.append(
+            f"Supera su límite de crédito (${redondear(limite):.2f}; "
+            f"saldo proyectado ${redondear(saldo_proyectado):.2f})"
+        )
+    motivo = "; ".join(problemas) if problemas else None
+
+    return {
+        "solvente": solvente,
+        "bloqueoActivo": True,
+        "diasCredito": dias,
+        "limiteCreditoUsd": float(redondear(limite)) if limite is not None else None,
+        "saldoUsd": float(redondear(saldo_actual)),
+        "saldoPendienteUsd": float(redondear(saldo_pendiente)),
+        "vencidoUsd": float(redondear(saldo_vencido)),
+        "aFavorUsd": float(redondear(a_favor)),
+        "montoNuevoUsd": float(redondear(monto_nuevo)),
+        "saldoProyectadoUsd": float(redondear(saldo_proyectado)),
+        "documentosPendientes": len(pendientes),
+        "fechaAncla": fecha_ancla,
+        "fechaLimiteHeredada": fecha_limite_heredada,
+        "diasAtraso": dias_atraso,
+        "vencidoPorPlazo": vencido_por_plazo,
+        "excedeLimite": excede_limite,
+        "documentoMasAntiguo": doc_ancla_dict,
+        "motivo": motivo,
+    }
+
+
+def evaluar_solvencia_cliente(
+    cur,
+    empresa: str,
+    codigo: str,
+    monto_nuevo_usd: Decimal = CERO,
+    p: Parametros | None = None,
+) -> dict:
+    """Evalua la solvencia actual en BD de un cliente (empresa, codigo)."""
+    p = p or parametros(cur)
+    cod_raw = (codigo or "").strip()
+    cod_norm = normalizar_codigo(cod_raw)
+    cur.execute(
+        'SELECT "diasCredito", "limiteCreditoUsd" FROM "Cliente" '
+        "WHERE \"empresa\"::text = %s AND (\"codigo\" = %s OR COALESCE(NULLIF(ltrim(\"codigo\", '0'), ''), \"codigo\") = %s) "
+        'ORDER BY ("codigo" = %s) DESC LIMIT 1',
+        (empresa, cod_raw, cod_norm, cod_raw),
+    )
+    cli = cur.fetchone()
+    dias_credito = cli["diasCredito"] if cli else None
+    limite_credito = Decimal(cli["limiteCreditoUsd"]) if (cli and cli["limiteCreditoUsd"] is not None) else None
+    estado = estado_cliente_normalizado(cur, empresa, cod_raw, p=p)
+    return evaluar_solvencia(estado, dias_credito, limite_credito, p, monto_nuevo_usd=monto_nuevo_usd)
+
+
 def estado_de_despachos(cur, despacho_ids: list[str], p: Parametros | None = None) -> dict[str, dict]:
     """Resumen de cartera del cliente de cada despacho (por su destino:
     Cliente.empresa + codigo sin ceros, el mismo codigo del extracto)."""

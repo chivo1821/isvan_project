@@ -167,6 +167,19 @@ ROUTERS_POR_ROL = {
     "VENDEDOR": [usuarios.router, vendedor.router, censo.router, administracion.router, catalogo.router, ventas.router],
     "COBRANZAS": [usuarios.router, cobranzas.router, administracion.router, catalogo.router, ventas.router, bancos.router],
     "SUPERVISOR": [usuarios.router, vendedor.router, censo.router, administracion.router, ventas.router],
+    "GASTOS": [usuarios.router, gastos.router],
+    "FACTURACION": [usuarios.router, administracion.router, catalogo.router, ventas.router, almacenes.router, inventario.router],
+    "ALMACENISTA": [usuarios.router, administracion.router, almacenes.router, catalogo.router, inventario.router],
+    "CONTADOR": [
+        usuarios.router,
+        administracion.router,
+        ventas.router,
+        bancos.router,
+        gastos.router,
+        inventario.router,
+        catalogo.router,
+        almacenes.router,
+    ],
 }
 
 # En Vercel, backend y frontend quedan bajo el mismo dominio (vercel.json:

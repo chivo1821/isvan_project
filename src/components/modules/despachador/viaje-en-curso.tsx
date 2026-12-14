@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { apiPost, mensajeDeError } from "@/lib/api-client";
-import { contarParadas, documentoDespacho, textoParadas } from "@/lib/constants";
+import { contarParadas, documentoDespacho, formatTelefono, textoParadas } from "@/lib/constants";
 import type { Cliente, Despacho, EstadoRuta, NoEntregado, Ruta, RutaPunto } from "@/lib/mock-data";
 import { conNoEntregadas } from "@/lib/no-entregados";
 import { cn } from "@/lib/utils";
@@ -271,7 +271,8 @@ export function ViajeEnCurso({
               const entregada = d.estado === "ENTREGADO";
               const estaEnAlmacen = esMoto && rutaActiva && d.estado !== "EN_TRANSITO" && d.estado !== "ENTREGADO";
               const estaSeleccionada = estaEnAlmacen && seleccionadosValidos.includes(d.id);
-              const { lat, lng, telefono } = d.destinoCliente;
+              const { lat, lng, contactoVendedor } = d.destinoCliente;
+              const telefonoVendedor = contactoVendedor?.telefono?.trim() ?? "";
               const conUbicacion = lat != null && lng != null;
               return (
                 <div
@@ -334,27 +335,35 @@ export function ViajeEnCurso({
                   {!entregada && (
                     <div className="min-w-0 space-y-2 sm:col-start-1">
                       {/* Google Maps sí, Waze no (decisión del cliente). */}
-                      {(conUbicacion || telefono) && (
-                        <div className="flex flex-wrap gap-2">
-                          {conUbicacion && (
-                            <Button asChild variant="outline" size="sm" className="h-10 sm:h-7">
-                              <a
-                                href={`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                              >
-                                <NavigationIcon />
-                                Google Maps
-                              </a>
-                            </Button>
-                          )}
-                          {telefono && (
-                            <Button asChild variant="outline" size="sm" className="h-10 sm:h-7">
-                              <a href={`tel:${telefono.replace(/[^\d+]/g, "")}`}>
-                                <PhoneIcon />
-                                Llamar
-                              </a>
-                            </Button>
+                      {(conUbicacion || telefonoVendedor) && (
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap gap-2">
+                            {conUbicacion && (
+                              <Button asChild variant="outline" size="sm" className="h-10 sm:h-7">
+                                <a
+                                  href={`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  <NavigationIcon />
+                                  Google Maps
+                                </a>
+                              </Button>
+                            )}
+                            {telefonoVendedor && (
+                              <Button asChild variant="outline" size="sm" className="h-10 sm:h-7">
+                                <a href={`tel:${telefonoVendedor.replace(/[^\d+]/g, "")}`}>
+                                  <PhoneIcon />
+                                  Llamar al vendedor
+                                </a>
+                              </Button>
+                            )}
+                          </div>
+                          {contactoVendedor && telefonoVendedor && (
+                            <p className="text-xs text-muted-foreground">
+                              Vendedor: {contactoVendedor.nombreVendedor} ({contactoVendedor.ruta}) ·{" "}
+                              {formatTelefono(telefonoVendedor)}
+                            </p>
                           )}
                         </div>
                       )}

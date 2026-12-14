@@ -23,7 +23,7 @@ export function BuscadorPantallas({ areas }: { areas: Area[] }) {
 
   useEffect(() => {
     function alTeclear(e: KeyboardEvent) {
-      if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey)) {
+      if (e.key?.toLowerCase() === "k" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         setAbierto((v) => !v);
       }

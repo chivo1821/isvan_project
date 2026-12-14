@@ -25,6 +25,7 @@ from app.services.cartera import CENTAVO, CERO, redondear
 from app.services.motorizados import validar_telefono
 
 METODOS_PORTAL = ("PAGO_MOVIL", "TRANSFERENCIA")
+METODOS_VENDEDOR = ("PAGO_MOVIL", "TRANSFERENCIA", "EFECTIVO", "DIVISAS", "RETENCION")
 METODOS = ("PAGO_MOVIL", "TRANSFERENCIA", "EFECTIVO", "DIVISAS", "RETENCION", "AJUSTE")
 METODO_ETIQUETA = {
     "PAGO_MOVIL": "Pago móvil",
@@ -59,11 +60,12 @@ def _monto(valor, nombre: str) -> Decimal | None:
     return monto
 
 
-def normalizar(datos: dict, *, desde_portal: bool) -> dict:
+def normalizar(datos: dict, *, desde_portal: bool = False, desde_vendedor: bool = False) -> dict:
     """Valida y normaliza los datos de un pago segun su metodo. Lanza
     ValueError con un mensaje para el usuario."""
     metodo = datos.get("metodo")
-    if metodo not in (METODOS_PORTAL if desde_portal else METODOS):
+    permitidos = METODOS_PORTAL if desde_portal else (METODOS_VENDEDOR if desde_vendedor else METODOS)
+    if metodo not in permitidos:
         raise ValueError("Método de pago no válido")
     fecha: date = datos["fechaPago"]
     if fecha > hoy_caracas():
@@ -106,6 +108,17 @@ def normalizar(datos: dict, *, desde_portal: bool) -> dict:
     return salida
 
 
+def _estado_cliente_norm(cur, empresa: str, codigo: str) -> cartera.EstadoCliente:
+    fn = getattr(cartera, "estado_cliente_normalizado", None)
+    if callable(fn):
+        return fn(cur, empresa, codigo)
+    cod_norm = cartera.normalizar_codigo(codigo)
+    return (
+        cartera.estados_normalizados(cur, [(empresa, cod_norm)]).get((empresa, cod_norm))
+        or cartera.EstadoCliente(empresa, cod_norm)
+    )
+
+
 def _aplicaciones_validas(cur, empresa: str, codigo: str, aplicaciones: list[dict], monto_usd: Decimal) -> list[tuple[str, Decimal]]:
     """[(documentoId, montoUsd)] verificados contra la cartera del cliente:
     cada documento suyo, por cobrar, y sin abonarle mas de su saldo."""
@@ -119,7 +132,7 @@ def _aplicaciones_validas(cur, empresa: str, codigo: str, aplicaciones: list[dic
         por_doc[a["documentoId"]] = monto
     if sum(por_doc.values(), CERO) > monto_usd + CENTAVO:
         raise ValueError("Lo abonado a los documentos supera el monto del pago")
-    estado = cartera.estado_cliente(cur, empresa, codigo)
+    estado = _estado_cliente_norm(cur, empresa, codigo)
     saldos = {d.id: d.saldoUsd for d in estado.documentos}
     for doc_id, monto in por_doc.items():
         if doc_id not in saldos:
@@ -186,13 +199,16 @@ def _registrar_ingreso_tesoreria_si_aplica(
     else:
         monto_mov = monto_usd
 
+    cod_norm = cartera.normalizar_codigo(pago["codigoCliente"])
     cur.execute(
         'SELECT COALESCE(vc."nombre", c."nombre") AS "nombre" '
         'FROM (SELECT 1) _ '
-        'LEFT JOIN "VentaCliente" vc ON vc."empresa" = %s AND vc."codigo" = %s '
+        'LEFT JOIN LATERAL (SELECT "nombre" FROM "VentaCliente" WHERE "empresa" = %s '
+        '  AND COALESCE(NULLIF(ltrim("codigo", \'0\'), \'\'), "codigo") = %s '
+        '  ORDER BY ("codigo" = %s) DESC LIMIT 1) vc ON true '
         'LEFT JOIN LATERAL (SELECT "nombre" FROM "Cliente" WHERE "empresa" = %s '
-        '  AND ltrim("codigo", \'0\') = %s LIMIT 1) c ON true',
-        (pago["empresa"], pago["codigoCliente"], pago["empresa"], pago["codigoCliente"]),
+        '  AND COALESCE(NULLIF(ltrim("codigo", \'0\'), \'\'), "codigo") = %s LIMIT 1) c ON true',
+        (pago["empresa"], cod_norm, pago["codigoCliente"], pago["empresa"], cod_norm),
     )
     cli_fila = cur.fetchone()
     tercero = (cli_fila["nombre"] if cli_fila and cli_fila.get("nombre") else None) or f"Cliente {pago['codigoCliente']}"
@@ -222,17 +238,20 @@ def _registrar_ingreso_tesoreria_si_aplica(
 def registrar(cur, *, empresa: str, codigo: str, datos: dict, aplicaciones: list[dict],
               cuenta_portal_id: str | None = None, usuario_id: str | None = None,
               comprobante: tuple[str, str] | None = None,
-              cuenta_tesoreria_id: str | None = None) -> str:
-    """Guarda un pago y devuelve su id. Desde el portal queda REPORTADO; si
-    lo registra cobranzas (usuario_id), VERIFICADO.
+              cuenta_tesoreria_id: str | None = None,
+              verificar_inmediato: bool | None = None) -> str:
+    """Guarda un pago y devuelve su id. Desde el portal o un vendedor queda
+    REPORTADO; si lo registra cobranzas (usuario_id sin verificar_inmediato=False),
+    VERIFICADO.
 
     `datos` ya pasado por normalizar(). Llamar antes de escribir nada mas en
     la transaccion: la busqueda de la tasa puede hacer commit."""
+    verificado = (usuario_id is not None) if verificar_inmediato is None else bool(verificar_inmediato)
     tasa = None
     monto_usd = datos["montoUsd"]
     if datos["montoBs"] is not None:
         try:
-            vigente = tasa_bcv.tasa_actual(cur)
+            vigente = tasa_bcv.tasa_actual(cur, hacer_commit=False)
         except tasa_bcv.TasaNoDisponible as e:
             raise HTTPException(503, f"{e}. Intenta más tarde.") from e
         tasa = Decimal(vigente["tasa"])
@@ -242,16 +261,21 @@ def registrar(cur, *, empresa: str, codigo: str, datos: dict, aplicaciones: list
 
     lista = _aplicaciones_validas(cur, empresa, codigo, aplicaciones, monto_usd)
     automatica = False
-    if usuario_id is not None and not lista:
+    if verificado and not lista:
         # Registrado por cobranzas sin documentos: queda repartido ya, a lo
         # que vence primero (ver reparto_automatico).
         lista, automatica = reparto_automatico(cur, empresa, codigo, monto_usd), True
+
+    if comprobante:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"Pago.comprobante:{comprobante[0]}",))
+        cur.execute('SELECT 1 FROM "Pago" WHERE "comprobanteClave" = %s', (comprobante[0],))
+        if cur.fetchone():
+            raise HTTPException(422, "Ese comprobante ya está en otro pago")
 
     # Numeracion correlativa sin choques entre dos reportes simultaneos.
     cur.execute("SELECT pg_advisory_xact_lock(hashtext('Pago.numero'))")
     numero = siguiente_numero(cur, "Pago", "P", 6)
     pago_id = f"pago-{uuid.uuid4().hex[:16]}"
-    verificado = usuario_id is not None
     ahora = ahora_utc()
     cur.execute("SAVEPOINT pago_nuevo")
     try:
@@ -261,7 +285,7 @@ def registrar(cur, *, empresa: str, codigo: str, datos: dict, aplicaciones: list
         cur.execute("ROLLBACK TO SAVEPOINT pago_nuevo")
         raise HTTPException(409, "Ese pago ya fue reportado (mismo banco, referencia y fecha)") from e
     _guardar_aplicaciones(cur, pago_id, lista, automatica)
-    if verificado and cuenta_tesoreria_id:
+    if verificado and cuenta_tesoreria_id and datos["metodo"] not in ("RETENCION", "AJUSTE"):
         cur.execute('SELECT * FROM "Pago" WHERE "id" = %s', (pago_id,))
         pago_fila = cur.fetchone()
         if pago_fila:
@@ -300,7 +324,7 @@ def reparto_automatico(cur, empresa: str, codigo: str, monto_usd: Decimal) -> li
     para que quede escrito a que documentos fue."""
     resto = monto_usd
     lista: list[tuple[str, Decimal]] = []
-    for doc in sorted(cartera.estado_cliente(cur, empresa, codigo).pendientes(), key=lambda d: (d.vence, d.fecha, d.numero)):
+    for doc in sorted(_estado_cliente_norm(cur, empresa, codigo).pendientes(), key=lambda d: (d.vence, d.fecha, d.numero)):
         if resto <= CERO:
             break
         parte = min(resto, doc.saldoUsd)
@@ -356,7 +380,7 @@ def verificar(
         "\"metodoVerificacion\" = 'MANUAL' WHERE \"id\" = %s",
         (usuario_id, ahora_utc(), pago_id),
     )
-    if cuenta_tesoreria_id:
+    if cuenta_tesoreria_id and pago["metodo"] not in ("RETENCION", "AJUSTE"):
         _registrar_ingreso_tesoreria_si_aplica(
             cur,
             pago=pago,
@@ -381,14 +405,19 @@ _SELECT_PAGO = (
     'p."telefono", p."cedulaRif", p."cuenta", p."referencia", p."fechaPago", p."montoBs", p."tasa", p."montoUsd", '
     'p."comprobanteClave" IS NOT NULL AS "tieneComprobante", p."comprobanteTipo", p."nota", p."estado", '
     'p."reportadoEn", p."revisadoEn", p."motivoRechazo", p."cuentaPortalId", p."cuentaTesoreriaId", '
-    'r."nombre" AS "revisadoPor", g."nombre" AS "registradoPor", cp."nombre" AS "reportadoPor", cp."email" AS "reportadoPorEmail", '
+    'ct."nombre" AS "cuentaTesoreriaNombre", ct."moneda" AS "cuentaTesoreriaMoneda", '
+    'r."nombre" AS "revisadoPor", g."nombre" AS "registradoPor", g."rol"::text AS "registradoPorRol", '
+    'cp."nombre" AS "reportadoPor", cp."email" AS "reportadoPorEmail", '
     'COALESCE(vc."nombre", c."nombre") AS "cliente" '
     'FROM "Pago" p LEFT JOIN "Usuario" r ON r."id" = p."revisadoPorId" '
     'LEFT JOIN "Usuario" g ON g."id" = p."registradoPorId" '
+    'LEFT JOIN "CuentaTesoreria" ct ON ct."id" = p."cuentaTesoreriaId" '
     'LEFT JOIN "CuentaPortal" cp ON cp."id" = p."cuentaPortalId" '
-    'LEFT JOIN "VentaCliente" vc ON vc."empresa" = p."empresa" AND vc."codigo" = p."codigoCliente" '
+    'LEFT JOIN LATERAL (SELECT "nombre" FROM "VentaCliente" WHERE "empresa" = p."empresa" '
+    '  AND COALESCE(NULLIF(ltrim("codigo", \'0\'), \'\'), "codigo") = COALESCE(NULLIF(ltrim(p."codigoCliente", \'0\'), \'\'), p."codigoCliente") '
+    '  ORDER BY ("codigo" = p."codigoCliente") DESC LIMIT 1) vc ON true '
     'LEFT JOIN LATERAL (SELECT "nombre" FROM "Cliente" WHERE "empresa" = p."empresa" '
-    '  AND ltrim("codigo", \'0\') = p."codigoCliente" LIMIT 1) c ON true '
+    '  AND COALESCE(NULLIF(ltrim("codigo", \'0\'), \'\'), "codigo") = COALESCE(NULLIF(ltrim(p."codigoCliente", \'0\'), \'\'), p."codigoCliente") LIMIT 1) c ON true '
 )
 
 

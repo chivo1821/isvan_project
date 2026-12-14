@@ -31,12 +31,14 @@ from app.schemas import (
     RutaCreate,
     RutaProgramacion,
     RutasConRelaciones,
+    RutasPlanificadasResponse,
     SalirParadasRequest,
     SugerenciaVehiculo,
     SugerenciaVehiculoRequest,
     en_utc,
 )
 from app.services import configuracion as cfg
+from app.services import contacto_vendedor
 from app.services import documentos_pdf
 from app.services.motorizados import actualizar_capacidad_motos
 from app.services import morocho
@@ -44,81 +46,16 @@ from app.services import planificacion as pl
 from app.services import reversos
 from app.services.plan_rutas import RADIO_MAX_PERMITIDO_KM, sugerir_plan_rutas
 from app.services.delivery import guardar_distancias_de_ruta
-from app.services.route_analysis import MINUTOS_POR_PARADA, LatLng, calcular_mejor_ruta_multi
 from app.services.suggest_vehiculo import sugerir_vehiculos
+from app.services.trazado_ruta import (
+    calcular_y_guardar_trazado as _calcular_y_guardar_trazado,
+    con_detalle as _con_detalle,
+    con_detalle_lote as _con_detalle_lote,
+)
 
 router = APIRouter(prefix="/rutas", tags=["rutas"])
 
 ALMACEN_BASE_ID = "alm-catia"
-
-
-def _con_detalle_lote(cur, rutas: list[dict], *, geometria_completa: bool = True) -> list[dict]:
-    """Version en lote: sin importar cuantas rutas ni cuantos despachos por
-    ruta, siempre son 3 consultas totales (despachos, items, puntos), en vez
-    de una por despacho anidada dentro de una por ruta (N+1). Con la base en
-    otra region (Neon) cada round-trip pesa mucho mas que en local.
-
-    geometria_completa=False trae solo el ultimo punto de cada ruta: es lo
-    unico que necesitan las vistas de lista (dashboard y seguimiento, para
-    ubicar el vehiculo en el mapa), y evita mandar miles de vertices por
-    ruta en cada carga de pagina. El detalle de una ruta si la trae completa.
-    """
-    if not rutas:
-        return []
-    ruta_ids = [r["id"] for r in rutas]
-
-    cur.execute('SELECT * FROM "Despacho" WHERE "rutaId" = ANY(%s) ORDER BY "ordenEnRuta"', (ruta_ids,))
-    despachos = cur.fetchall()
-
-    despacho_ids = [d["id"] for d in despachos]
-    items_por_despacho: dict[str, list[dict]] = {}
-    if despacho_ids:
-        cur.execute(
-            'SELECT "id", "despachoId", "descripcion", "cantidad", "cantidadSolicitada", "pesoUnitarioKg", "requiereFrio" '
-            'FROM "DespachoItem" WHERE "despachoId" = ANY(%s)',
-            (despacho_ids,),
-        )
-        for item in cur.fetchall():
-            despacho_id = item.pop("despachoId")
-            items_por_despacho.setdefault(despacho_id, []).append(item)
-
-    despachos_por_ruta: dict[str, list[dict]] = {}
-    for d in despachos:
-        d["items"] = items_por_despacho.get(d["id"], [])
-        despachos_por_ruta.setdefault(d["rutaId"], []).append(d)
-
-    if geometria_completa:
-        cur.execute('SELECT * FROM "RutaPunto" WHERE "rutaId" = ANY(%s) ORDER BY "orden"', (ruta_ids,))
-    else:
-        cur.execute(
-            'SELECT DISTINCT ON ("rutaId") * FROM "RutaPunto" WHERE "rutaId" = ANY(%s) '
-            'ORDER BY "rutaId", "orden" DESC',
-            (ruta_ids,),
-        )
-    puntos_por_ruta: dict[str, list[dict]] = {}
-    for p in cur.fetchall():
-        puntos_por_ruta.setdefault(p["rutaId"], []).append(p)
-
-    # Lo que hay que resolver antes de la salida (sin vehiculo, horarios que
-    # se pisan...): se calcula para todas las rutas del lote de una vez.
-    avisos = pl.avisos_de(cur, rutas)
-    # Las paradas que salieron sin entregarse siguen en la ruta, en rojo y con
-    # su motivo (ver reversos.no_entregados_de).
-    no_entregados = reversos.no_entregados_de(cur, ruta_ids)
-    return [
-        {
-            **r,
-            "despachos": despachos_por_ruta.get(r["id"], []),
-            "puntos": puntos_por_ruta.get(r["id"], []),
-            "avisos": avisos.get(r["id"], []),
-            "noEntregados": no_entregados.get(r["id"], []),
-        }
-        for r in rutas
-    ]
-
-
-def _con_detalle(cur, ruta_row: dict) -> dict:
-    return _con_detalle_lote(cur, [ruta_row])[0]
 
 
 def _sin_trazado(cur, ruta_id: str) -> dict:
@@ -325,6 +262,12 @@ def _relaciones_de_rutas(cur, usuario: dict, rutas: list[dict]) -> dict:
     # los endpoints de lista (un repartidor: los de su vehiculo).
     cur.execute('SELECT * FROM "Cliente" WHERE "id" = ANY(%s::text[]) ORDER BY "nombre"', (cliente_ids,))
     clientes = cur.fetchall()
+    contactos = contacto_vendedor.contactos_por_clientes(cur, clientes)
+    ocultar_datos_sensibles = es_repartidor(usuario)
+    for c in clientes:
+        c["contactoVendedor"] = contactos.get(c["id"])
+        if ocultar_datos_sensibles:
+            contacto_vendedor.sanitizar_cliente_para_repartidor(c)
 
     cur.execute(
         f'SELECT v.*, {CONDUCTOR_DEL_VEHICULO} AS "conductor" FROM "Vehiculo" v '
@@ -458,13 +401,14 @@ def agenda(desde: date, hasta: date):
         if rutas:
             cur.execute(
                 'SELECT d."rutaId", d."id", d."numero", d."numeroDocumento", d."tipoDocumento", d."estado", '
+                'd."destinoClienteId" AS "clienteId", '
                 'c."empresa"::text AS "empresa", c."codigo" AS "codigoCliente", c."nombre" AS "cliente", c."ciudad", '
                 'COALESCE(SUM(i."cantidad" * i."pesoUnitarioKg"), 0)::float AS "pesoKg" '
                 'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
                 'LEFT JOIN "DespachoItem" i ON i."despachoId" = d."id" '
                 'WHERE d."rutaId" = ANY(%s) '
                 'GROUP BY d."rutaId", d."id", d."numero", d."numeroDocumento", d."tipoDocumento", d."estado", '
-                'c."empresa", c."codigo", c."nombre", c."ciudad", d."ordenEnRuta" '
+                'd."destinoClienteId", c."empresa", c."codigo", c."nombre", c."ciudad", d."ordenEnRuta" '
                 'ORDER BY d."rutaId", d."ordenEnRuta"',
                 ([r["id"] for r in rutas],),
             )
@@ -646,6 +590,78 @@ def guardar_configuracion(clave: str, data: ValorAjuste, usuario: dict = Depends
             raise HTTPException(422, str(e)) from e
         conn.commit()
         return [{**a, "actualizadoEn": en_utc(a["actualizadoEn"]) if a["actualizadoEn"] else None} for a in cfg.todos(cur)]
+
+
+@router.get(
+    "/planificadas",
+    response_model=RutasPlanificadasResponse,
+    dependencies=[Depends(requiere_rol("DESPACHOS"))],
+)
+def listar_rutas_planificadas():
+    """Rutas en estado PLANIFICADA con resumen de carga, clientes y vehiculo,
+    junto a la flota disponible para el selector de reasignacion de despachos."""
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT * FROM "Ruta" WHERE "estado" = \'PLANIFICADA\' '
+            'ORDER BY "salidaProgramada" ASC, "numero" ASC'
+        )
+        rutas = cur.fetchall()
+
+        despachos_por_ruta: dict[str, list[dict]] = {}
+        if rutas:
+            cur.execute(
+                'SELECT d."rutaId", d."id", d."destinoClienteId", c."empresa"::text AS "empresa", '
+                'COALESCE(SUM(i."cantidad" * i."pesoUnitarioKg"), 0)::float AS "pesoKg" '
+                'FROM "Despacho" d '
+                'JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+                'LEFT JOIN "DespachoItem" i ON i."despachoId" = d."id" '
+                'WHERE d."rutaId" = ANY(%s) '
+                'GROUP BY d."rutaId", d."id", d."destinoClienteId", c."empresa"',
+                ([r["id"] for r in rutas],),
+            )
+            for row in cur.fetchall():
+                despachos_por_ruta.setdefault(row["rutaId"], []).append(row)
+
+        cur.execute(
+            f'SELECT v.*, {CONDUCTOR_DEL_VEHICULO} AS "conductor" '
+            'FROM "Vehiculo" v ORDER BY v."placa"'
+        )
+        vehiculos = cur.fetchall()
+
+    vehiculos_por_id = {v["id"]: v for v in vehiculos}
+    opciones = []
+    for r in rutas:
+        v_prin = vehiculos_por_id.get(r["vehiculoId"]) if r["vehiculoId"] else None
+        v_apoyo = vehiculos_por_id.get(r["vehiculoApoyoId"]) if r.get("vehiculoApoyoId") else None
+        capacidad_kg = None
+        if v_prin:
+            capacidad_kg = float(v_prin["capacidadKg"]) + (float(v_apoyo["capacidadKg"]) if v_apoyo else 0.0)
+        vehiculo_placa = (
+            (f"{v_prin['placa']} + {v_apoyo['placa']}" if v_apoyo else v_prin["placa"])
+            if v_prin
+            else None
+        )
+        pedidos = despachos_por_ruta.get(r["id"], [])
+        clientes_ids = {p["destinoClienteId"] for p in pedidos}
+        opciones.append({
+            "id": r["id"],
+            "numero": r["numero"],
+            "estado": r["estado"],
+            "origenId": r["origenId"],
+            "salidaProgramada": r["salidaProgramada"],
+            "vehiculoId": r["vehiculoId"],
+            "vehiculoApoyoId": r.get("vehiculoApoyoId"),
+            "vehiculoPlaca": vehiculo_placa,
+            "vehiculoTipo": v_prin["tipo"] if v_prin else None,
+            "conductor": v_prin["conductor"] if v_prin else None,
+            "pesoKg": round(sum(p["pesoKg"] for p in pedidos), 2),
+            "capacidadKg": capacidad_kg,
+            "cantidadPedidos": len(pedidos),
+            "clientesDistintos": len(clientes_ids),
+            "clienteUnicoId": next(iter(clientes_ids)) if len(clientes_ids) == 1 else None,
+            "empresas": sorted({p["empresa"] for p in pedidos if p.get("empresa")}),
+        })
+    return {"rutas": opciones, "vehiculos": vehiculos}
 
 
 @router.get("/{ruta_id}/con-relaciones", response_model=RutasConRelaciones)
@@ -848,64 +864,6 @@ def crear_ruta(data: RutaCreate, usuario: dict = Depends(requiere_rol("DESPACHOS
 
         cur.execute('SELECT * FROM "Ruta" WHERE "id" = %s', (ruta_id,))
         return _con_detalle(cur, cur.fetchone())
-
-
-def _calcular_y_guardar_trazado(cur, ruta_id: str, despachos: list[dict], almacen: dict) -> None:
-    """Calcula el orden de visita y el trazado de una ruta, y los persiste
-    (Despacho.ordenEnRuta + RutaPunto + totales de la Ruta). Se usa tanto al
-    crear la ruta como al recalcularla."""
-    origen = LatLng(lat=almacen["lat"], lng=almacen["lng"])
-    paradas = [LatLng(lat=d["clienteLat"], lng=d["clienteLng"]) for d in despachos]
-    resultado, orden, indices_parada = calcular_mejor_ruta_multi(origen, paradas)
-
-    # El TSP devuelve solo tiempo de manejo. Al total se le suma lo que el
-    # vehiculo pasa detenido entregando en cada cliente, que es la mayor
-    # parte del dia de un repartidor (ver MINUTOS_POR_PARADA).
-    tiempo_total_min = resultado.tiempo_min + len(despachos) * MINUTOS_POR_PARADA
-
-    cur.execute(
-        'UPDATE "Ruta" SET "distanciaTotalKm" = %s, "tiempoTotalMin" = %s WHERE "id" = %s',
-        (resultado.distancia_km, tiempo_total_min, ruta_id),
-    )
-
-    for posicion, indice_despacho in enumerate(orden):
-        cur.execute(
-            'UPDATE "Despacho" SET "rutaId" = %s, "ordenEnRuta" = %s WHERE "id" = %s',
-            (ruta_id, posicion + 1, despachos[indice_despacho]["id"]),
-        )
-
-    # indices_parada[pos] = indice (en resultado.geometry) del punto de
-    # llegada de la parada visitada en la posicion `pos` de `orden`. Varios
-    # despachos al mismo cliente comparten ese punto (es una sola parada
-    # fisica): se marca el primero, y los demas igual se entregan por su
-    # propio estado de Despacho, no por el RutaPunto.
-    despacho_por_indice_geometria: dict[int, str] = {}
-    for posicion, indice_geometria in enumerate(indices_parada):
-        despacho_por_indice_geometria.setdefault(indice_geometria, despachos[orden[posicion]]["id"])
-
-    # Se guarda la geometria completa que devuelve la red vial (puede ser de
-    # cientos a miles de puntos en un trayecto largo) -- reducirla aca
-    # cortaria curvas reales de las calles. La cantidad de RutaPunto no es
-    # un problema (el mapa ya filtra que puntos marca, ver
-    # seguimiento-detalle-map.tsx); se inserta en lote para que no sea lenta
-    # con geometrias grandes.
-    cur.execute('DELETE FROM "RutaPunto" WHERE "rutaId" = %s', (ruta_id,))
-    ahora = ahora_utc()
-    n = len(resultado.geometry)
-    filas = []
-    for i, (lng, lat) in enumerate(resultado.geometry):
-        estado_punto = "salida" if i == 0 else "en_ruta"
-        offset_min = resultado.tiempo_min * (i / (n - 1)) if n > 1 else 0
-        filas.append((
-            f"rp-{uuid.uuid4().hex[:10]}", ruta_id, i + 1, lat, lng, estado_punto,
-            ahora + timedelta(minutes=offset_min), despacho_por_indice_geometria.get(i),
-        ))
-    cur.executemany(
-        'INSERT INTO "RutaPunto" '
-        '("id", "rutaId", "orden", "lat", "lng", "estado", "timestamp", "paradaDespachoId") '
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-        filas,
-    )
 
 
 @router.post(

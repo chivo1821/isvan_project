@@ -71,8 +71,10 @@ export function AvisoTasa({ tasa }: { tasa: EstadoTasa }) {
 
 export const ESTADO_TONO = {
   BORRADOR: "neutral",
+  PENDIENTE_REVISION_CREDITO: "warning",
   CONFIRMADO: "info",
   FACTURADO: "success",
+  RECHAZADO_CREDITO: "destructive",
   ANULADO: "neutral",
   EN_EMISION: "warning",
   EMITIDA: "success",
@@ -84,8 +86,10 @@ export const ESTADO_TONO = {
 
 export const ESTADO_TEXTO: Record<string, string> = {
   BORRADOR: "Borrador",
+  PENDIENTE_REVISION_CREDITO: "En revisión de crédito",
   CONFIRMADO: "Confirmado",
   FACTURADO: "Facturado",
+  RECHAZADO_CREDITO: "Dado de baja (crédito)",
   ANULADO: "Anulado",
   EN_EMISION: "Emitiendo",
   EMITIDA: "Emitida",

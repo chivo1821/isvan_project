@@ -86,9 +86,28 @@ export type Pago = {
   // Solo en el panel de cobranzas:
   revisadoPor?: string | null;
   registradoPor?: string | null;
+  registradoPorRol?: string | null;
   reportadoPor?: string | null;
   reportadoPorEmail?: string | null;
+  cuentaTesoreriaId?: string | null;
+  cuentaTesoreriaNombre?: string | null;
+  cuentaTesoreriaMoneda?: "VES" | "USD" | null;
   pendientes?: Documento[];
+};
+
+export type CuentaTesoreriaCobranza = {
+  id: string;
+  nombre: string;
+  tipo: string;
+  moneda: "VES" | "USD";
+  bancoCodigo: string | null;
+  numeroCuenta: string | null;
+  cuentaPortalId: string | null;
+};
+
+export type CuentasTesoreriaResponse = {
+  moduloBancosActivo: boolean;
+  cuentas: CuentaTesoreriaCobranza[];
 };
 
 export type Movimiento = {
@@ -316,4 +335,40 @@ export type DetalleDocumento = {
  * vehículo, ruta): del despacho solo si ya se entregó y cuándo. */
 export type DetalleDocumentoPortal = Omit<DetalleDocumento, "despacho" | "rutaComercial" | "origen"> & {
   entrega: { estado: string; entregadoEn: string | null } | null;
+};
+
+/** GET /vendedor/cobranzas/clientes */
+export type ClienteCobranzaVendedor = ResumenCliente & {
+  ruta: string | null;
+  solvente: boolean;
+  fechaLimiteHeredada: string | null;
+  pagosEnRevision: number;
+};
+
+export type ResumenCobranzasVendedor = {
+  totalClientes: number;
+  conSaldo: number;
+  insolventes: number;
+  alDia: number;
+  carteraUsd: number;
+  vencidoUsd: number;
+  pagosEnRevision: number;
+};
+
+export type ListaCobranzasVendedor = {
+  resumen: ResumenCobranzasVendedor;
+  clientes: ClienteCobranzaVendedor[];
+};
+
+/** GET /vendedor/cobranzas/clientes/{empresa}/{codigo} */
+export type DetalleClienteVendedor = ResumenCliente & {
+  ruta: string | null;
+  datos: { nombre: string; ruta: string | null; tipo: string | null; telefono: string | null; email: string | null; ciudad: string | null } | null;
+  solvente: boolean;
+  fechaLimiteHeredada: string | null;
+  solvencia: { solvente: boolean; fechaLimiteHeredada: string | null; diasAtraso: number; motivo: string | null };
+  documentos: Documento[];
+  pagos: Pago[];
+  cuentasEmpresa: CuentaEmpresa[];
+  tasa: { fecha: string; tasa: number; fuente: string } | null;
 };

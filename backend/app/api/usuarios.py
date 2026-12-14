@@ -4,11 +4,16 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.auth import get_current_user, hash_password, requiere_rol, verify_password
 from app.core.db import get_connection
+from app.core.fechas import ahora_utc
 from app.core.permisos import ROLES_DE_UN_MODULO, es_repartidor
 from app.schemas import (
     AsignarRutasVentaRequest,
     AsignarVehiculoRequest,
     CambiarPasswordRequest,
+    CambiarRolRequest,
+    ContactoVendedorRutaItem,
+    ContactoVendedorRutaUpsert,
+    ContactosRutasResponse,
     PermisoExcepcionesRequest,
     ResetPasswordRequest,
     RutaVenta,
@@ -16,6 +21,7 @@ from app.schemas import (
     UsuarioCreate,
     en_utc,
 )
+from app.services import bitacora, contacto_vendedor
 
 router = APIRouter(prefix="/usuarios", tags=["usuarios"])
 
@@ -53,6 +59,151 @@ def crear_usuario(data: UsuarioCreate):
         row = cur.fetchone()
         conn.commit()
         return row
+
+
+# ---------- Contactos de vendedores por ruta ----------
+# Van antes de /{usuario_id}/* para no colisionar con rutas parametrizadas.
+
+
+@router.get(
+    "/contactos-rutas",
+    response_model=ContactosRutasResponse,
+    dependencies=[Depends(requiere_rol("DESPACHOS"))],
+)
+def listar_contactos_rutas():
+    """Catalogo de telefonos de vendedores por ruta (TRALOG e ISVAN) mas las
+    rutas detectadas en VentaCliente / Cliente sin contacto configurado."""
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT "id", "ruta", "nombreVendedor", "telefono", "activo", "actualizadoEn" '
+            'FROM "ContactoVendedorRuta"'
+        )
+        contactos = sorted(cur.fetchall(), key=lambda c: contacto_vendedor.orden_natural_ruta(c["ruta"]))
+        sin_contacto = contacto_vendedor.rutas_sin_contacto(cur, {c["ruta"] for c in contactos})
+        return {"contactos": contactos, "rutasSinContacto": sin_contacto}
+
+
+@router.put(
+    "/contactos-rutas",
+    response_model=ContactoVendedorRutaItem,
+)
+def guardar_contacto_ruta(
+    data: ContactoVendedorRutaUpsert,
+    usuario_actual: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Crea o actualiza el telefono de vendedor asociado a una ruta (solo ADMIN)."""
+    try:
+        ruta_norm = contacto_vendedor.normalizar_codigo_ruta(data.ruta, estricta=True)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    if not ruta_norm:
+        raise HTTPException(400, "Codigo de ruta invalido")
+    nombre = " ".join(data.nombreVendedor.split())
+    if len(nombre) < 2:
+        raise HTTPException(400, "Escribe el nombre del vendedor")
+    try:
+        telefono = contacto_vendedor.normalizar_telefono_contacto(data.telefono)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+    ahora = ahora_utc()
+    with get_connection() as conn, conn.cursor() as cur:
+        if data.crear:
+            nuevo_id = f"cvr-{uuid.uuid4().hex[:10]}"
+            cur.execute(
+                'INSERT INTO "ContactoVendedorRuta" '
+                '("id", "ruta", "nombreVendedor", "telefono", "activo", "actualizadoPorId", "actualizadoEn") '
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                'ON CONFLICT ("organizacionId", "ruta") DO NOTHING '
+                'RETURNING "id", "ruta", "nombreVendedor", "telefono", "activo", "actualizadoEn"',
+                (nuevo_id, ruta_norm, nombre, telefono, bool(data.activo), usuario_actual["id"], ahora),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(409, f"Ya existe un contacto configurado para la ruta {ruta_norm}")
+            anterior = None
+        else:
+            cur.execute(
+                'SELECT "id", "ruta", "nombreVendedor", "telefono", "activo" '
+                'FROM "ContactoVendedorRuta" WHERE "ruta" = %s FOR UPDATE',
+                (ruta_norm,),
+            )
+            anterior = cur.fetchone()
+            nuevo_id = anterior["id"] if anterior else f"cvr-{uuid.uuid4().hex[:10]}"
+            cur.execute(
+                'INSERT INTO "ContactoVendedorRuta" '
+                '("id", "ruta", "nombreVendedor", "telefono", "activo", "actualizadoPorId", "actualizadoEn") '
+                "VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                'ON CONFLICT ("organizacionId", "ruta") DO UPDATE SET '
+                '"nombreVendedor" = EXCLUDED."nombreVendedor", '
+                '"telefono" = EXCLUDED."telefono", '
+                '"activo" = EXCLUDED."activo", '
+                '"actualizadoPorId" = EXCLUDED."actualizadoPorId", '
+                '"actualizadoEn" = EXCLUDED."actualizadoEn" '
+                'RETURNING "id", "ruta", "nombreVendedor", "telefono", "activo", "actualizadoEn"',
+                (nuevo_id, ruta_norm, nombre, telefono, bool(data.activo), usuario_actual["id"], ahora),
+            )
+            row = cur.fetchone()
+        bitacora.registrar(
+            cur,
+            usuario_actual["id"],
+            "ContactoVendedorRuta",
+            row["id"],
+            "actualizar" if anterior else "crear",
+            antes=(
+                {
+                    "ruta": anterior["ruta"],
+                    "nombreVendedor": anterior["nombreVendedor"],
+                    "telefono": anterior["telefono"],
+                    "activo": anterior["activo"],
+                }
+                if anterior
+                else None
+            ),
+            despues={
+                "ruta": row["ruta"],
+                "nombreVendedor": row["nombreVendedor"],
+                "telefono": row["telefono"],
+                "activo": row["activo"],
+            },
+        )
+        conn.commit()
+        return row
+
+
+@router.delete(
+    "/contactos-rutas/{contacto_id}",
+    status_code=204,
+)
+def eliminar_contacto_ruta(
+    contacto_id: str,
+    usuario_actual: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Elimina un contacto de vendedor por ruta (solo ADMIN)."""
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT "id", "ruta", "nombreVendedor", "telefono", "activo" '
+            'FROM "ContactoVendedorRuta" WHERE "id" = %s FOR UPDATE',
+            (contacto_id,),
+        )
+        anterior = cur.fetchone()
+        if not anterior:
+            raise HTTPException(404, "Contacto de ruta no encontrado")
+        cur.execute('DELETE FROM "ContactoVendedorRuta" WHERE "id" = %s', (contacto_id,))
+        bitacora.registrar(
+            cur,
+            usuario_actual["id"],
+            "ContactoVendedorRuta",
+            contacto_id,
+            "eliminar",
+            antes={
+                "ruta": anterior["ruta"],
+                "nombreVendedor": anterior["nombreVendedor"],
+                "telefono": anterior["telefono"],
+                "activo": anterior["activo"],
+            },
+        )
+        conn.commit()
 
 
 @router.patch("/{usuario_id}/password", status_code=204)
@@ -170,6 +321,61 @@ def permitir_excepciones(usuario_id: str, data: PermisoExcepcionesRequest):
             'UPDATE "Usuario" SET "autorizaExcepciones" = %s WHERE "id" = %s RETURNING *', (data.autoriza, usuario_id)
         )
         actualizado = cur.fetchone()
+        conn.commit()
+        return actualizado
+
+
+@router.patch("/{usuario_id}/rol", response_model=Usuario)
+def cambiar_rol(
+    usuario_id: str,
+    data: CambiarRolRequest,
+    usuario_actual: dict = Depends(requiere_rol("ADMIN")),
+):
+    """Cambia el rol de un usuario (solo ADMIN). Limpia campos dependientes
+    del rol anterior y protege al ultimo administrador activo."""
+    if usuario_actual["id"] == usuario_id and data.rol != "ADMIN":
+        raise HTTPException(400, "No puedes quitarte el rol de administrador")
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT "rol", "autogestionado", "vehiculoAsignadoId", "autorizaExcepciones" '
+            'FROM "Usuario" WHERE "id" = %s FOR UPDATE',
+            (usuario_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, "Usuario no encontrado")
+        if row["autogestionado"]:
+            raise HTTPException(400, "Un motorizado autogestionado no puede cambiar de rol")
+
+        if row["rol"] == "ADMIN" and data.rol != "ADMIN":
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('Usuario.admin_rol'))")
+            cur.execute(
+                'SELECT COUNT(*) AS "n" FROM "Usuario" WHERE "rol" = \'ADMIN\' AND "activo" = true AND "id" <> %s',
+                (usuario_id,),
+            )
+            if cur.fetchone()["n"] == 0:
+                raise HTTPException(409, "Debe quedar al menos un administrador activo")
+
+        vehiculo_id = row["vehiculoAsignadoId"] if data.rol == "REPARTIDOR" else None
+        autoriza_excepciones = (
+            row["autorizaExcepciones"] if data.rol in ("ADMIN", "APROBADOR", "COBRANZAS") else False
+        )
+        cur.execute(
+            'UPDATE "Usuario" SET "rol" = %s, "vehiculoAsignadoId" = %s, "autorizaExcepciones" = %s '
+            'WHERE "id" = %s RETURNING *',
+            (data.rol, vehiculo_id, autoriza_excepciones, usuario_id),
+        )
+        actualizado = cur.fetchone()
+        bitacora.registrar(
+            cur,
+            usuario_actual["id"],
+            "Usuario",
+            usuario_id,
+            "cambiar_rol",
+            antes={"rol": row["rol"]},
+            despues={"rol": data.rol},
+        )
         conn.commit()
         return actualizado
 

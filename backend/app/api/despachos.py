@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import re
 import uuid
+from datetime import timezone
 
 import openpyxl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
@@ -18,7 +19,9 @@ from app.core.db import get_connection
 from app.core.fechas import ahora_utc
 from app.core.permisos import es_de_su_vehiculo, es_repartidor, vehiculo_asignado
 from app.core.excel_utils import mapear_columnas, normalizar_encabezado, valor_a_texto
-from app.services import cartera, planificacion as pl, reversos
+from app.services import bitacora, cartera, morocho, planificacion as pl, reversos
+from app.services.delivery import guardar_distancias_de_ruta
+from app.services.trazado_ruta import calcular_y_guardar_trazado, con_detalle
 from app.services.ventas_import import ALIAS_COLUMNAS as ALIAS_VENTAS
 from app.services.ventas_import import describir_columnas, reconocer_columnas
 from app.core.numero import siguiente_numero, siguientes_numeros
@@ -33,6 +36,8 @@ from app.schemas import (
     DevolucionesPendientesResponse,
     ImportarExcelConfirmarRequest,
     ImportarExcelPreviewResponse,
+    MoverDespachoRutaRequest,
+    MoverDespachoRutaResponse,
     RevisarDevolucionResponse,
     RevisarTodasDevolucionesResponse,
     ReversarRutaRequest,
@@ -952,6 +957,220 @@ def reversar_despacho(despacho_id: str, data: ReversarRutaRequest, usuario: dict
 
         cur.execute('SELECT * FROM "Despacho" WHERE "id" = %s', (despacho_id,))
         return _con_reversos(cur, _con_items(cur, cur.fetchone()))
+
+
+@router.post("/{despacho_id}/mover-ruta", response_model=MoverDespachoRutaResponse)
+def mover_despacho_de_ruta(
+    despacho_id: str,
+    data: MoverDespachoRutaRequest,
+    usuario: dict = Depends(requiere_rol("DESPACHOS")),
+):
+    """Mueve de forma atomica un despacho de su guia/ruta PLANIFICADA actual a
+    otra guia PLANIFICADA existente o a una guia nueva, recalculando trazados,
+    validando capacidad maxima (HTTP 409) y regla de Morocho, y auditando en
+    Bitacora sin crear DespachoReverso."""
+    if data.modo == "existente":
+        if not data.rutaDestinoId:
+            raise HTTPException(400, "Debes indicar la ruta destino")
+    else:
+        if data.salidaProgramada is None:
+            raise HTTPException(400, "Debes indicar la salida programada para la nueva ruta")
+
+    motivo_limpio = (data.motivo or "").strip() or None
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute('SELECT "rutaId" FROM "Despacho" WHERE "id" = %s', (despacho_id,))
+        prev = cur.fetchone()
+        if not prev:
+            raise HTTPException(404, "Despacho no encontrado")
+        ruta_origen_id = prev["rutaId"]
+        if not ruta_origen_id:
+            raise HTTPException(400, "Este despacho no esta asignado a ninguna guia/ruta")
+
+        # Locks deterministicos en orden de id sobre Ruta antes de bloquear Despacho
+        ruta_destino: dict | None = None
+        if data.modo == "existente":
+            if data.rutaDestinoId == ruta_origen_id:
+                raise HTTPException(400, "La ruta destino debe ser distinta a la ruta actual")
+            cur.execute(
+                'SELECT * FROM "Ruta" WHERE "id" = ANY(%s) ORDER BY "id" FOR UPDATE',
+                ([ruta_origen_id, data.rutaDestinoId],),
+            )
+            rutas_bloqueadas = {r["id"]: r for r in cur.fetchall()}
+            ruta_origen = rutas_bloqueadas.get(ruta_origen_id)
+            ruta_destino = rutas_bloqueadas.get(data.rutaDestinoId)
+            if not ruta_origen:
+                raise HTTPException(404, "Ruta origen no encontrada")
+            if not ruta_destino:
+                raise HTTPException(404, "Ruta destino no encontrada")
+        else:
+            cur.execute('SELECT * FROM "Ruta" WHERE "id" = %s FOR UPDATE', (ruta_origen_id,))
+            ruta_origen = cur.fetchone()
+            if not ruta_origen:
+                raise HTTPException(404, "Ruta origen no encontrada")
+
+        cur.execute(
+            'SELECT d.*, c."lat" AS "clienteLat", c."lng" AS "clienteLng" '
+            'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+            'WHERE d."id" = %s FOR UPDATE OF d',
+            (despacho_id,),
+        )
+        despacho = cur.fetchone()
+        if not despacho:
+            raise HTTPException(404, "Despacho no encontrado")
+        if despacho["rutaId"] != ruta_origen["id"]:
+            raise HTTPException(409, "El despacho cambio de ruta mientras tanto: intenta de nuevo")
+
+        # Validaciones de negocio estrictas
+        if ruta_origen["estado"] != "PLANIFICADA":
+            raise HTTPException(400, "Solo se pueden mover despachos de una ruta planificada")
+        if despacho["estado"] not in ("APROBADO", "EN_PREPARACION") or despacho["salidaEn"] is not None:
+            raise HTTPException(400, "Este despacho ya salio o fue entregado y no puede moverse")
+        if sin_ubicacion(despacho["clienteLat"], despacho["clienteLng"]):
+            raise HTTPException(
+                400,
+                f'El cliente del despacho {despacho["numero"]} no tiene una ubicacion valida '
+                "(faltan las coordenadas o estan en 0,0)",
+            )
+
+        cur.execute('SELECT * FROM "Almacen" WHERE "id" = %s', (ruta_origen["origenId"],))
+        almacen_origen = cur.fetchone()
+        if not almacen_origen:
+            raise HTTPException(400, f'No existe el almacen de origen "{ruta_origen["origenId"]}" en la base de datos.')
+
+        if data.modo == "existente":
+            assert ruta_destino is not None
+            if ruta_destino["estado"] != "PLANIFICADA":
+                raise HTTPException(400, "Solo se puede mover a una ruta destino en estado PLANIFICADA")
+            if ruta_destino["origenId"] != ruta_origen["origenId"]:
+                raise HTTPException(400, "La ruta destino debe tener el mismo almacen de origen")
+
+            cur.execute(
+                'SELECT d.*, c."lat" AS "clienteLat", c."lng" AS "clienteLng" '
+                'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+                'WHERE d."rutaId" = %s ORDER BY d."ordenEnRuta"',
+                (ruta_destino["id"],),
+            )
+            existentes_destino = cur.fetchall()
+            todos_destino = existentes_destino + [despacho]
+
+            morocho.validar_un_cliente(
+                ruta_destino.get("vehiculoApoyoId"),
+                {d["destinoClienteId"] for d in todos_destino},
+            )
+            peso_destino = pl.peso_total_despachos(cur, [d["id"] for d in todos_destino])
+            pl.validar_capacidad_vehiculo(
+                cur, ruta_destino["vehiculoId"], ruta_destino.get("vehiculoApoyoId"), peso_destino
+            )
+
+            ruta_destino_id = ruta_destino["id"]
+            ruta_destino_numero = ruta_destino["numero"]
+            calcular_y_guardar_trazado(cur, ruta_destino_id, todos_destino, almacen_origen)
+            guardar_distancias_de_ruta(cur, ruta_destino_id)
+        else:
+            if data.vehiculoId is not None:
+                cur.execute('SELECT 1 FROM "Vehiculo" WHERE "id" = %s', (data.vehiculoId,))
+                if not cur.fetchone():
+                    raise HTTPException(400, "El vehiculo no existe")
+            morocho.validar_apoyo(cur, data.vehiculoId, data.vehiculoApoyoId)
+            morocho.validar_un_cliente(data.vehiculoApoyoId, {despacho["destinoClienteId"]})
+            peso_despacho = pl.peso_total_despachos(cur, [despacho_id])
+            pl.validar_capacidad_vehiculo(cur, data.vehiculoId, data.vehiculoApoyoId, peso_despacho)
+
+            ruta_destino_numero = siguiente_numero(cur, "Ruta", "R", 4)
+            ruta_destino_id = f"ruta-{uuid.uuid4().hex[:10]}"
+            salida = data.salidaProgramada.astimezone(timezone.utc).replace(tzinfo=None)
+            cur.execute(
+                'INSERT INTO "Ruta" '
+                '("id", "numero", "vehiculoId", "vehiculoApoyoId", "origenId", "creadoPorId", "estado", '
+                '"salidaProgramada") VALUES (%s, %s, %s, %s, %s, %s, \'PLANIFICADA\', %s) RETURNING *',
+                (
+                    ruta_destino_id,
+                    ruta_destino_numero,
+                    data.vehiculoId,
+                    data.vehiculoApoyoId,
+                    ruta_origen["origenId"],
+                    usuario["id"],
+                    salida,
+                ),
+            )
+            calcular_y_guardar_trazado(cur, ruta_destino_id, [despacho], almacen_origen)
+            guardar_distancias_de_ruta(cur, ruta_destino_id)
+
+        # Limpiar referencia del despacho movido en la ruta origen y recalcular o cancelar si queda vacia
+        cur.execute(
+            'UPDATE "RutaPunto" SET "paradaDespachoId" = NULL '
+            'WHERE "rutaId" = %s AND "paradaDespachoId" = %s',
+            (ruta_origen["id"], despacho_id),
+        )
+        cur.execute(
+            'SELECT d.*, c."lat" AS "clienteLat", c."lng" AS "clienteLng" '
+            'FROM "Despacho" d JOIN "Cliente" c ON c."id" = d."destinoClienteId" '
+            'WHERE d."rutaId" = %s ORDER BY d."ordenEnRuta"',
+            (ruta_origen["id"],),
+        )
+        restantes_origen = cur.fetchall()
+        if restantes_origen:
+            calcular_y_guardar_trazado(cur, ruta_origen["id"], restantes_origen, almacen_origen)
+            ruta_origen_cancelada = False
+        else:
+            motivo_cancel = f"Despacho {despacho['numero']} movido a ruta {ruta_destino_numero}"
+            if motivo_limpio:
+                motivo_cancel = f"{motivo_cancel} ({motivo_limpio})"
+            reversos.cancelar_ruta(
+                cur,
+                ruta_origen,
+                usuario["id"],
+                motivo_cancel,
+                [],
+                hubo_entregas=False,
+            )
+            ruta_origen_cancelada = True
+
+        # Verificar si alguna de las guias ya fue impresa (GuiaRuta) para avisar reimpresion
+        cur.execute(
+            'SELECT DISTINCT "rutaId" FROM "GuiaRuta" WHERE "rutaId" = ANY(%s)',
+            ([ruta_origen["id"], ruta_destino_id],),
+        )
+        rutas_con_guia = {r["rutaId"] for r in cur.fetchall()}
+        guia_impresa_origen = ruta_origen["id"] in rutas_con_guia
+        guia_impresa_destino = ruta_destino_id in rutas_con_guia
+
+        bitacora.registrar(
+            cur,
+            usuario["id"],
+            "Despacho",
+            despacho_id,
+            "mover_ruta",
+            antes={
+                "rutaId": ruta_origen["id"],
+                "rutaNumero": ruta_origen["numero"],
+                "ordenEnRuta": despacho.get("ordenEnRuta"),
+            },
+            despues={
+                "rutaId": ruta_destino_id,
+                "rutaNumero": ruta_destino_numero,
+                "modo": data.modo,
+                "motivo": motivo_limpio,
+                "rutaOrigenCancelada": ruta_origen_cancelada,
+                "guiaImpresaOrigen": guia_impresa_origen,
+                "guiaImpresaDestino": guia_impresa_destino,
+            },
+        )
+        conn.commit()
+
+        cur.execute('SELECT * FROM "Ruta" WHERE "id" = %s', (ruta_destino_id,))
+        ruta_destino_completa = con_detalle(cur, cur.fetchone())
+        return {
+            "despachoId": despacho_id,
+            "despachoNumero": despacho["numero"],
+            "rutaOrigenId": ruta_origen["id"],
+            "rutaOrigenNumero": ruta_origen["numero"],
+            "rutaOrigenCancelada": ruta_origen_cancelada,
+            "guiaImpresaOrigen": guia_impresa_origen,
+            "guiaImpresaDestino": guia_impresa_destino,
+            "rutaDestino": ruta_destino_completa,
+        }
 
 
 @router.patch(

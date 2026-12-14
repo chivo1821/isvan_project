@@ -27,18 +27,45 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ROL_USUARIO_META, TIPO_VEHICULO_META } from "@/lib/constants";
+import { ROL_DESCRIPCION, ROL_USUARIO_META, TIPO_VEHICULO_META } from "@/lib/constants";
 import type { Usuario, Vehiculo } from "@/lib/mock-data";
 import type { RolUsuario } from "@prisma/client";
 
-const ROLES: RolUsuario[] = ["ADMIN", "DESPACHOS", "APROBADOR", "REPARTIDOR", "VENDEDOR", "COBRANZAS", "SUPERVISOR"];
+const ROLES: RolUsuario[] = [
+  "ADMIN",
+  "DESPACHOS",
+  "APROBADOR",
+  "REPARTIDOR",
+  "VENDEDOR",
+  "COBRANZAS",
+  "SUPERVISOR",
+  "GASTOS",
+  "FACTURACION",
+  "ALMACENISTA",
+  "CONTADOR",
+];
 
 const usuarioSchema = z.object({
   nombre: z.string().min(1, "El nombre es obligatorio"),
   email: z.email("Ingresa un email válido"),
-  rol: z.enum(["ADMIN", "DESPACHOS", "APROBADOR", "REPARTIDOR", "VENDEDOR", "COBRANZAS", "SUPERVISOR"], {
-    error: "Selecciona un rol",
-  }),
+  rol: z.enum(
+    [
+      "ADMIN",
+      "DESPACHOS",
+      "APROBADOR",
+      "REPARTIDOR",
+      "VENDEDOR",
+      "COBRANZAS",
+      "SUPERVISOR",
+      "GASTOS",
+      "FACTURACION",
+      "ALMACENISTA",
+      "CONTADOR",
+    ],
+    {
+      error: "Selecciona un rol",
+    }
+  ),
   password: z.string().min(8, "La contraseña debe tener al menos 8 caracteres"),
   vehiculoAsignadoId: z.string().optional(),
 });
@@ -146,6 +173,7 @@ export function NuevoUsuarioDialog({
                   </Select>
                 )}
               />
+              {rolElegido && <p className="text-xs text-muted-foreground">{ROL_DESCRIPCION[rolElegido]}</p>}
               {errors.rol && <p className="text-xs text-destructive">{errors.rol.message}</p>}
             </div>
 

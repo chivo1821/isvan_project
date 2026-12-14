@@ -17,6 +17,7 @@ import {
   NavigationIcon,
   PackageIcon,
   SettingsIcon,
+  ShoppingCartIcon,
   TruckIcon,
   WalletIcon,
 } from "lucide-react";
@@ -84,6 +85,14 @@ export const AREAS: Area[] = [
       { label: "Tablero", href: "/cobranzas", claves: "cartera deuda" },
       { label: "Pagos por verificar", href: "/cobranzas/pagos", claves: "comprobantes" },
       { label: "Clientes", href: "/cobranzas/clientes", claves: "estado de cuenta" },
+      ...soloAdministrativo([
+        {
+          label: "Revisión de crédito",
+          href: "/administrativo/credito",
+          roles: ADMIN,
+          claves: "solvencia bloqueo aprobar credito clientes",
+        },
+      ]),
     ],
   },
   {
@@ -144,14 +153,59 @@ export const AREAS: Area[] = [
 
   // Los módulos de un solo rol: sus pantallas sueltas, como hasta ahora.
   { id: "mis-despachos", label: "Mis despachos", icon: PackageIcon, roles: ["VENDEDOR"], secciones: [{ label: "Mis despachos", href: "/vendedor" }] },
+  { id: "mis-pedidos-venta", label: "Pedidos", icon: ShoppingCartIcon, roles: ["VENDEDOR"], secciones: [{ label: "Pedidos", href: "/vendedor/pedidos", claves: "tomar pedido ventas catalogo" }] },
   { id: "visitas", label: "Visitas", icon: MapPinCheckIcon, roles: ["VENDEDOR"], secciones: [{ label: "Visitas", href: "/vendedor/visitas" }] },
   { id: "mis-indicadores", label: "Indicadores", icon: BarChart3Icon, roles: ["VENDEDOR"], secciones: [{ label: "Indicadores", href: "/vendedor/indicadores" }] },
   { id: "mi-censo", label: "Censo", icon: ClipboardCheckIcon, roles: ["VENDEDOR"], secciones: [{ label: "Censo", href: "/vendedor/censo" }] },
+  { id: "mi-cobranza", label: "Cobranzas", icon: HandCoinsIcon, roles: ["VENDEDOR"], secciones: [{ label: "Cobranzas", href: "/vendedor/cobranzas" }] },
   { id: "supervision", label: "Vendedores", icon: MapPinCheckIcon, roles: ["SUPERVISOR"], secciones: [{ label: "Vendedores", href: "/supervisor" }] },
   { id: "indicadores-supervisor", label: "Indicadores", icon: BarChart3Icon, roles: ["SUPERVISOR"], secciones: [{ label: "Indicadores", href: "/supervisor/indicadores" }] },
   { id: "censo-supervisor", label: "Censo de clientes", icon: ClipboardCheckIcon, roles: ["SUPERVISOR"], secciones: [{ label: "Censo de clientes", href: "/censo" }] },
   { id: "mis-pedidos", label: "Mis pedidos", icon: NavigationIcon, roles: ["REPARTIDOR"], secciones: [{ label: "Mis pedidos", href: "/despachador" }] },
   { id: "mi-cuenta", label: "Mi estado de cuenta", icon: WalletIcon, roles: ["REPARTIDOR"], secciones: [{ label: "Mi estado de cuenta", href: "/despachador/cuenta" }] },
+  {
+    id: "gastos-rol",
+    label: "Gastos",
+    icon: WalletIcon,
+    roles: ["GASTOS"],
+    secciones: [{ label: "Gastos", href: "/gastos", claves: "cargas plantilla excel" }],
+  },
+  {
+    id: "facturacion-rol",
+    label: "Facturación",
+    icon: PackageIcon,
+    roles: ["FACTURACION"],
+    secciones: soloAdministrativo([
+      { label: "Pedidos", href: "/administrativo/pedidos" },
+      { label: "Documentos de venta", href: "/administrativo/documentos", claves: "facturas notas de credito" },
+      { label: "Catálogo y precios", href: "/administrativo/catalogo", claves: "productos listas de precio" },
+    ]),
+  },
+  {
+    id: "almacen-rol",
+    label: "Inventario",
+    icon: BoxesIcon,
+    roles: ["ALMACENISTA"],
+    secciones: soloAdministrativo([
+      { label: "Existencias", href: "/administrativo/inventario", claves: "lotes ajustes almacen" },
+      { label: "Catálogo y precios", href: "/administrativo/catalogo", claves: "productos listas de precio" },
+    ]),
+  },
+  {
+    id: "contabilidad-rol",
+    label: "Contabilidad",
+    icon: LandmarkIcon,
+    roles: ["CONTADOR"],
+    secciones: [
+      ...soloAdministrativo([
+        { label: "Libro de ventas", href: "/administrativo/libro", claves: "iva seniat" },
+        { label: "Documentos de venta", href: "/administrativo/documentos", claves: "facturas notas de credito" },
+        { label: "Bancos y caja", href: "/administrativo/bancos", claves: "cuentas tesoreria conciliacion" },
+        { label: "Existencias", href: "/administrativo/inventario", claves: "lotes almacen" },
+      ]),
+      { label: "Resultados y gastos", href: "/gastos", claves: "estado de resultados excel" },
+    ],
+  },
 
   {
     id: "configuracion",

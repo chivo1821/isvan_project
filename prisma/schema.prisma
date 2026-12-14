@@ -24,6 +24,10 @@ enum RolUsuario {
   VENDEDOR // ve los despachos de sus rutas de venta y registra sus visitas
   COBRANZAS // verifica los pagos que reportan los clientes y ve su cartera
   SUPERVISOR // supervisa a los vendedores: ve sus visitas y el censo, sin tocar nada
+  GASTOS // carga y consulta gastos (sin ver estado de resultados)
+  FACTURACION // pedidos, facturacion y notas (sin aprobar credito insolvente)
+  ALMACENISTA // inventario, depositos, entradas y ajustes
+  CONTADOR // consulta de libros fiscales, bancos, inventario y resultados
 }
 
 enum Empresa {
@@ -201,9 +205,10 @@ model Usuario {
   permisosExtra         UsuarioPermiso[]
   cargasGasto           GastoCarga[]
   // App movil: las jornadas de campo y la ultima posicion conocida.
-  jornadas              Jornada[]
-  ultimaPosicion        UltimaPosicion?
-  demandasNoAtendidas   DemandaNoAtendida[]      @relation("DemandaNoAtendidaVendedor")
+  jornadas                  Jornada[]
+  ultimaPosicion            UltimaPosicion?
+  demandasNoAtendidas       DemandaNoAtendida[]      @relation("DemandaNoAtendidaVendedor")
+  contactosRutaActualizados ContactoVendedorRuta[]   @relation("ContactosRutaActualizados")
 }
 
 // Sesiones respaldadas en BD (no JWT): revocar una sesion es borrar la fila,
@@ -1434,6 +1439,7 @@ model EmpresaFiscal {
   demandasNoAtendidas DemandaNoAtendida[]
   cuentasTesoreria    CuentaTesoreria[]
   conciliaciones      ConciliacionBancaria[]
+  plantillasFormaLibre PlantillaFormaLibre[]
 
   @@unique([organizacionId, codigo])
 }
@@ -1633,8 +1639,10 @@ model Tarea {
 
 enum EstadoPedido {
   BORRADOR
+  PENDIENTE_REVISION_CREDITO
   CONFIRMADO
   FACTURADO
+  RECHAZADO_CREDITO
   ANULADO
 }
 
@@ -1655,23 +1663,30 @@ enum EstadoDocumentoVenta {
 // Un pedido del cliente. El id lo puede generar quien lo crea (la app del
 // vendedor sin senal): reenviar el mismo pedido no lo duplica.
 model Pedido {
-  id                String       @id
-  organizacionId    String       @default("org-principal")
-  empresaId         String
-  numero            String
-  clienteId         String
-  almacenId         String
-  vendedorId        String?
+  id                      String       @id
+  organizacionId          String       @default("org-principal")
+  empresaId               String
+  numero                  String
+  clienteId               String
+  almacenId               String
+  vendedorId              String?
   // WEB | APP | PORTAL
-  origen            String       @default("WEB")
-  estado            EstadoPedido @default(BORRADOR)
-  listaPrecioCodigo String?
-  notas             String?
-  creadoPorId       String
-  creadoEn          DateTime     @default(now())
-  confirmadoEn      DateTime?
-  anuladoEn         DateTime?
-  motivoAnulacion   String?
+  origen                  String       @default("WEB")
+  estado                  EstadoPedido @default(BORRADOR)
+  listaPrecioCodigo       String?
+  notas                   String?
+  creadoPorId             String
+  creadoEn                DateTime     @default(now())
+  confirmadoEn            DateTime?
+  anuladoEn               DateTime?
+  motivoAnulacion         String?
+  // SOLVENTE | PENDIENTE | APROBADO_ADMIN | RECHAZADO_ADMIN
+  aprobacionCreditoEstado String?
+  aprobacionCreditoPorId  String?
+  aprobacionCreditoEn     DateTime?
+  aprobacionCreditoMotivo String?
+  saldoVencidoEvaluadoUsd Decimal?     @db.Decimal(20, 2)
+  fechaLimiteHeredada     DateTime?    @db.Date
 
   items               PedidoItem[]
   demandasNoAtendidas DemandaNoAtendida[]
@@ -1679,6 +1694,27 @@ model Pedido {
   @@unique([empresaId, numero])
   @@index([empresaId, estado])
   @@index([clienteId])
+}
+
+model PlantillaFormaLibre {
+  id                        String             @id @default(cuid())
+  organizacionId            String             @default("org-principal")
+  empresaId                 String
+  empresa                   EmpresaFiscal      @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  tipoDocumento             TipoDocumentoVenta
+  anchoMm                   Decimal            @default(215.90) @db.Decimal(6, 2)
+  altoMm                    Decimal            @default(279.40) @db.Decimal(6, 2)
+  margenSuperiorMm          Decimal            @default(42.00) @db.Decimal(6, 2)
+  margenInferiorMm          Decimal            @default(28.00) @db.Decimal(6, 2)
+  margenIzquierdoMm         Decimal            @default(12.00) @db.Decimal(6, 2)
+  margenDerechoMm           Decimal            @default(12.00) @db.Decimal(6, 2)
+  imprimirEncabezadoEmpresa Boolean            @default(false)
+  configuracion             Json               @default("{}")
+  actualizadoPorId          String?
+  actualizadoEn             DateTime           @default(now())
+
+  @@unique([empresaId, tipoDocumento])
+  @@index([organizacionId])
 }
 
 model DemandaNoAtendida {
@@ -2184,4 +2220,21 @@ model ClasificacionDevolucionVenta {
   @@unique([empresa, codTipoDoc, numDoc])
   @@index([empresa, areaImputableId])
   @@index([motivoId])
+}
+
+// ---------- Contactos de vendedores por ruta ----------
+
+model ContactoVendedorRuta {
+  id               String   @id @default(cuid())
+  organizacionId   String   @default("org-principal")
+  ruta             String // Codigo canonico: "R1".."R9", "11", "10", "12", "77", etc.
+  nombreVendedor   String
+  telefono         String // Formato normalizado para marcar, ej. "04126247157"
+  activo           Boolean  @default(true)
+  actualizadoPorId String?
+  actualizadoPor   Usuario? @relation("ContactosRutaActualizados", fields: [actualizadoPorId], references: [id], onDelete: SetNull)
+  actualizadoEn    DateTime @default(now())
+
+  @@unique([organizacionId, ruta])
+  @@index([organizacionId])
 }

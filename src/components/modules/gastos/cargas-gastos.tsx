@@ -23,7 +23,13 @@ import { formatDateTime, formatNumero, formatUsd } from "@/lib/constants";
 import { formatFecha } from "@/lib/indicadores";
 import type { CargaGasto } from "@/lib/gastos";
 
-export function CargasGastos({ cargas }: { cargas: CargaGasto[] }) {
+export function CargasGastos({
+  cargas,
+  puedeRevertir = true,
+}: {
+  cargas: CargaGasto[];
+  puedeRevertir?: boolean;
+}) {
   const router = useRouter();
   const [procesando, setProcesando] = useState<string | null>(null);
 
@@ -60,7 +66,7 @@ export function CargasGastos({ cargas }: { cargas: CargaGasto[] }) {
             <TableHead className="text-right">Total</TableHead>
             <TableHead>Estado</TableHead>
             <TableHead>Subida</TableHead>
-            <TableHead className="text-right">Acciones</TableHead>
+            {puedeRevertir && <TableHead className="text-right">Acciones</TableHead>}
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -87,34 +93,36 @@ export function CargasGastos({ cargas }: { cargas: CargaGasto[] }) {
                 {formatDateTime(c.subidaEn)}
                 {c.subidaPor && <span className="block text-xs">por {c.subidaPor}</span>}
               </TableCell>
-              <TableCell className="text-right">
-                {c.estado === "CONFIRMADA" && (
-                  <AlertDialog>
-                    <AlertDialogTrigger asChild>
-                      <Button variant="ghost" size="sm" disabled={procesando === c.id}>
-                        <Undo2Icon />
-                        Revertir
-                      </Button>
-                    </AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>¿Revertir esta carga?</AlertDialogTitle>
-                        <AlertDialogDescription>
-                          Sus {formatNumero(c.filas)} gastos ({formatUsd(c.totalUsd, 2)}) dejan de contar en el
-                          resultado. La carga queda en el historial como revertida; para corregirla, sube el archivo
-                          otra vez.
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel>Cancelar</AlertDialogCancel>
-                        <AlertDialogAction variant="destructive" onClick={() => revertir(c)}>
+              {puedeRevertir && (
+                <TableCell className="text-right">
+                  {c.estado === "CONFIRMADA" && (
+                    <AlertDialog>
+                      <AlertDialogTrigger asChild>
+                        <Button variant="ghost" size="sm" disabled={procesando === c.id}>
+                          <Undo2Icon />
                           Revertir
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
-                )}
-              </TableCell>
+                        </Button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>¿Revertir esta carga?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            Sus {formatNumero(c.filas)} gastos ({formatUsd(c.totalUsd, 2)}) dejan de contar en el
+                            resultado. La carga queda en el historial como revertida; para corregirla, sube el archivo
+                            otra vez.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel>Cancelar</AlertDialogCancel>
+                          <AlertDialogAction variant="destructive" onClick={() => revertir(c)}>
+                            Revertir
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  )}
+                </TableCell>
+              )}
             </TableRow>
           ))}
         </TableBody>

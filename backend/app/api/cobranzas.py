@@ -12,14 +12,23 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 import uuid
 from datetime import date
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request
 
-from app.api.portal import estado_cuenta_libro, servir_comprobante
+from app.api.portal import (
+    COMPROBANTE_MAXIMO_BYTES,
+    TIPOS_COMPROBANTE,
+    SolicitudComprobante,
+    _EXTENSION_TIPO,
+    _almacen,
+    estado_cuenta_libro,
+    servir_comprobante,
+)
 from app.api.reportes import _como_adjunto
 from app.core.auth import requiere_rol
 from app.core.db import get_connection
@@ -36,13 +45,40 @@ from app.schemas import (
     VincularClienteRequest,
     en_utc,
 )
-from app.services import bancos, cartera, configuracion, correo, documento_cobro, pagos, tablero_cobranzas, tasa_bcv
+from app.services import almacen_fotos as af
+from app.services import bancos, cartera, configuracion, correo, documento_cobro, empresas, pagos, tablero_cobranzas, tasa_bcv
 from app.services import jornadas
 from app.services.motorizados import validar_telefono
+
+from pydantic import Field
 
 router = APIRouter(prefix="/cobranzas", tags=["cobranzas"], dependencies=[Depends(requiere_rol("COBRANZAS"))])
 
 CodigoPath = Annotated[str, Path(max_length=20, pattern=r"^[A-Za-z0-9-]+$")]
+RUTA_CARGA_LOCAL_COBRANZAS = "/cobranzas/pagos/comprobante/carga"
+
+
+def _prefijo_cobranzas(usuario_id: str) -> str:
+    return "pagos/cobranzas_" + re.sub(r"[^A-Za-z0-9_-]", "_", usuario_id) + "/"
+
+
+def _comprobante_cobranzas_valido(cur, usuario_id: str, clave: str) -> tuple[str, str]:
+    try:
+        af.validar_clave(clave)
+    except ValueError:
+        raise HTTPException(422, "Comprobante inválido") from None
+    if not clave.startswith(_prefijo_cobranzas(usuario_id)):
+        raise HTTPException(422, "Ese comprobante no pertenece a tu sesión")
+    cur.execute('SELECT 1 FROM "Pago" WHERE "comprobanteClave" = %s', (clave,))
+    if cur.fetchone():
+        raise HTTPException(422, "Ese comprobante ya está en otro pago")
+    guardada = _almacen().guardada(clave)
+    if guardada is None:
+        raise HTTPException(422, "El comprobante no terminó de subir; vuelve a intentar")
+    tipo = guardada.tipo.split(";")[0].strip().lower() or _EXTENSION_TIPO.get(clave.rsplit(".", 1)[-1], "")
+    if tipo not in TIPOS_COMPROBANTE or guardada.bytes > COMPROBANTE_MAXIMO_BYTES:
+        raise HTTPException(422, "El comprobante no es válido (tipo o tamaño)")
+    return clave, tipo
 
 
 def _instantes(fila: dict, *campos: str) -> dict:
@@ -221,9 +257,9 @@ def _con_detalle(cur, lista: list[dict]) -> list[dict]:
     """Agrega a cada pago lo que hace falta para revisarlo: de cada documento
     que abona, su vencimiento y su saldo de hoy; y si esta por verificar,
     todo lo que el cliente tiene pendiente (para corregir a que se abona)."""
-    claves = sorted({(g["empresa"], g["codigoCliente"]) for g in lista})
+    claves = sorted({(g["empresa"], cartera.normalizar_codigo(g["codigoCliente"])) for g in lista})
     p = cartera.parametros(cur)
-    estados = cartera.estados(cur, claves, p=p) if claves else {}
+    estados = cartera.estados_normalizados(cur, claves, p=p) if claves else {}
     documentos = {d.id: d for est in estados.values() for d in est.documentos}
     salida = []
     for g in lista:
@@ -236,7 +272,7 @@ def _con_detalle(cur, lista: list[dict]) -> list[dict]:
             a["saldoUsd"] = float(doc.saldoUsd) if doc else None
             a["estadoDocumento"] = doc.como_dict(p.hoy)["estado"] if doc else None
         if g["estado"] == "REPORTADO":
-            est = estados.get((g["empresa"], g["codigoCliente"]))
+            est = estados.get((g["empresa"], cartera.normalizar_codigo(g["codigoCliente"])))
             g["pendientes"] = [d.como_dict(p.hoy) for d in est.pendientes()] if est else []
         salida.append(g)
     return salida
@@ -253,10 +289,71 @@ def _avisar_cliente(cur, pago: dict, asunto: str, parrafos: list[str]) -> None:
 
 class PagoManualConTesoreriaCreate(PagoManualCreate):
     cuentaTesoreriaId: str | None = None
+    comprobanteClave: str | None = Field(default=None, max_length=200)
 
 
 class VerificarPagoConTesoreriaRequest(VerificarPagoRequest):
     cuentaTesoreriaId: str | None = None
+
+
+@router.get("/cuentas-tesoreria")
+def cuentas_tesoreria(empresa: Empresa, usuario: dict = Depends(requiere_rol("COBRANZAS"))):
+    org_id = usuario.get("organizacionId", "org-principal")
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT "id" FROM "EmpresaFiscal" WHERE "codigo" = %s AND "organizacionId" = %s LIMIT 1',
+            (str(empresa), org_id),
+        )
+        emp = cur.fetchone()
+        if not emp:
+            return {"moduloBancosActivo": False, "cuentas": []}
+        empresas.exigir(cur, usuario, emp["id"])
+        if not empresas.modulo_activo(cur, "bancos", emp["id"]):
+            return {"moduloBancosActivo": False, "cuentas": []}
+        cur.execute(
+            'SELECT "id", "nombre", "tipo", "moneda", "bancoCodigo", "numeroCuenta", "cuentaPortalId" '
+            'FROM "CuentaTesoreria" WHERE "empresaId" = %s AND "activa" = true '
+            'ORDER BY "moneda", "nombre"',
+            (emp["id"],),
+        )
+        return {"moduloBancosActivo": True, "cuentas": cur.fetchall()}
+
+
+@router.post("/pagos/comprobante/subida")
+def pedir_subida_comprobante(datos: SolicitudComprobante, usuario: dict = Depends(requiere_rol("COBRANZAS"))):
+    tipo = datos.tipo.split(";")[0].strip().lower()
+    if tipo not in TIPOS_COMPROBANTE:
+        raise HTTPException(422, "El comprobante tiene que ser una imagen (JPG, PNG, WEBP) o un PDF")
+    if datos.bytes > COMPROBANTE_MAXIMO_BYTES:
+        raise HTTPException(422, f"El comprobante pesa más de {COMPROBANTE_MAXIMO_BYTES // 1_000_000} MB")
+    clave = f"{_prefijo_cobranzas(usuario['id'])}{uuid.uuid4().hex}.{TIPOS_COMPROBANTE[tipo]}"
+    subida = _almacen().subida(clave, tipo, datos.bytes, ruta_carga=RUTA_CARGA_LOCAL_COBRANZAS)
+    return {
+        "clave": clave,
+        "url": subida.url,
+        "metodo": subida.metodo,
+        "cabeceras": subida.cabeceras,
+        "conSesion": subida.con_sesion,
+    }
+
+
+@router.put("/pagos/comprobante/carga/{ficha}", status_code=204)
+async def carga_local_comprobante(ficha: str, request: Request, usuario: dict = Depends(requiere_rol("COBRANZAS"))):
+    almacen = _almacen()
+    if not isinstance(almacen, af.AlmacenLocal):
+        raise HTTPException(404, "No disponible")
+    try:
+        carga = almacen.leer_ficha(ficha)
+    except ValueError as e:
+        raise HTTPException(403, str(e)) from e
+    if not carga["c"].startswith(_prefijo_cobranzas(usuario["id"])):
+        raise HTTPException(403, "Ese enlace no es tuyo")
+    if (request.headers.get("content-type") or "").split(";")[0].strip().lower() != carga["t"]:
+        raise HTTPException(403, "El tipo del archivo no coincide con el enlace")
+    contenido = await request.body()
+    if len(contenido) != carga["b"]:
+        raise HTTPException(403, "El tamaño del archivo no coincide con el enlace")
+    almacen.guardar(carga["c"], contenido)
 
 
 @router.post("/pagos", status_code=201)
@@ -268,10 +365,16 @@ def registrar_pago(data: PagoManualConTesoreriaCreate, usuario: dict = Depends(r
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
     with get_connection() as conn, conn.cursor() as cur:
+        comprobante = (
+            _comprobante_cobranzas_valido(cur, usuario["id"], data.comprobanteClave)
+            if data.comprobanteClave
+            else None
+        )
         try:
             pago_id = pagos.registrar(
-                cur, empresa=data.empresa, codigo=data.codigoCliente, datos=datos,
+                cur, empresa=data.empresa, codigo=cartera.normalizar_codigo(data.codigoCliente), datos=datos,
                 aplicaciones=[a.model_dump() for a in data.aplicaciones], usuario_id=usuario["id"],
+                comprobante=comprobante,
                 cuenta_tesoreria_id=data.cuentaTesoreriaId,
             )
         except ValueError as e:

@@ -16,7 +16,7 @@ function fechaCorta(iso: string | null): string {
   return `${partes[2]}/${partes[1]}`;
 }
 
-export function IndicadorTasaBcv() {
+export function IndicadorTasaBcv({ puedeActualizar = false }: { puedeActualizar?: boolean }) {
   const router = useRouter();
   const [estado, setEstado] = useState<EstadoTasa | null>(null);
   const [actualizando, setActualizando] = useState(false);
@@ -80,17 +80,19 @@ export function IndicadorTasaBcv() {
       {estado.fecha && (
         <span className="hidden text-[11px] text-muted-foreground sm:inline">· {fechaCorta(estado.fecha)}</span>
       )}
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        className="size-5 rounded-full hover:bg-background/70"
-        onClick={refrescar}
-        disabled={actualizando}
-        aria-label="Actualizar tasa BCV"
-      >
-        <RefreshCwIcon className={`size-3 ${actualizando ? "animate-spin" : ""}`} />
-      </Button>
+      {puedeActualizar && (
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-5 rounded-full hover:bg-background/70"
+          onClick={refrescar}
+          disabled={actualizando}
+          aria-label="Actualizar tasa BCV"
+        >
+          <RefreshCwIcon className={`size-3 ${actualizando ? "animate-spin" : ""}`} />
+        </Button>
+      )}
     </div>
   );
 }

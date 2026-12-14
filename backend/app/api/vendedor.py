@@ -20,31 +20,47 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import re
 import uuid
 from collections import Counter
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from pydantic import BaseModel, Field
 
 from app.api import indicadores as ind
+from app.api.portal import (
+    COMPROBANTE_MAXIMO_BYTES,
+    TIPOS_COMPROBANTE,
+    SolicitudComprobante,
+    _EXTENSION_TIPO,
+    _almacen,
+    servir_comprobante,
+)
 from app.core.auth import requiere_rol
 from app.core.db import get_connection
 from app.core.fechas import ahora_utc, dias_caracas_en_utc, hoy_caracas
 from app.core.permisos import es_vendedor, rutas_del_vendedor
 from app.core.ubicacion import sin_ubicacion
+from app.services import almacen_fotos as af
+from app.services import bancos, cartera
 from app.services import censo_tablero as ct
-from app.services import empresas, inventario
+from app.services import empresas, inventario, pagos, tasa_bcv
 from app.services.maestra_import import EMPRESAS, RUTA_DE_BAJA, codigo_normalizado
 from app.schemas import (
     DespachosVendedor,
+    Empresa,
     IniciarVisitaRequest,
+    PagoAplicacionIn,
     RendimientoVendedores,
     RutaVenta,
     TerminarVisitaRequest,
     Visita,
     VisitasSemana,
+    en_utc,
 )
 from app.services import censo_tablero
 from app.services import cuadro_metas
@@ -757,3 +773,313 @@ def demanda_no_atendida_vendedor(
             vendedor_id=usuario["id"] if es_vendedor(usuario) else None,
             producto_id=productoId,
         )
+
+
+# ---------- Cobranzas del vendedor ----------
+
+RUTA_CARGA_LOCAL_VENDEDOR = "/vendedor/cobranzas/pagos/comprobante/carga"
+_CodigoClientePath = Annotated[str, Path(max_length=30, pattern=r"^[A-Za-z0-9-]+$")]
+
+
+def _prefijo_cobranza_vendedor(usuario_id: str) -> str:
+    return f"cobranza-vendedores/{re.sub(r'[^A-Za-z0-9_-]', '_', usuario_id)}/"
+
+
+def _cliente_en_rutas_vendedor(cur, usuario_id: str, empresa: str, codigo: str) -> dict:
+    rutas = rutas_del_vendedor(cur, usuario_id)
+    clientes = _clientes_de_sus_rutas(cur, rutas) if rutas else []
+    cod_norm = codigo_normalizado(codigo)
+    for c in clientes:
+        if c["empresa"] == str(empresa) and c["codigo"] == cod_norm:
+            return c
+    raise HTTPException(403, "Este cliente no pertenece a tus rutas asignadas")
+
+
+def _comprobante_vendedor_valido(cur, usuario_id: str, clave: str | None) -> tuple[str, str]:
+    clave_limpia = (clave or "").strip()
+    if not clave_limpia:
+        raise HTTPException(422, "El comprobante de pago es obligatorio")
+    try:
+        af.validar_clave(clave_limpia)
+    except ValueError:
+        raise HTTPException(422, "Comprobante inválido") from None
+    if not clave_limpia.startswith(_prefijo_cobranza_vendedor(usuario_id)):
+        raise HTTPException(422, "Ese comprobante no pertenece a tu usuario")
+    cur.execute('SELECT 1 FROM "Pago" WHERE "comprobanteClave" = %s', (clave_limpia,))
+    if cur.fetchone():
+        raise HTTPException(422, "Ese comprobante ya está en otro pago")
+    guardada = _almacen().guardada(clave_limpia)
+    if guardada is None:
+        raise HTTPException(422, "El comprobante no terminó de subir; vuelve a intentar")
+    tipo = guardada.tipo.split(";")[0].strip().lower() or _EXTENSION_TIPO.get(clave_limpia.rsplit(".", 1)[-1], "")
+    if tipo not in TIPOS_COMPROBANTE or guardada.bytes > COMPROBANTE_MAXIMO_BYTES:
+        raise HTTPException(422, "El comprobante no es válido (tipo o tamaño)")
+    return clave_limpia, tipo
+
+
+class PagoVendedorCreate(BaseModel):
+    empresa: Empresa
+    codigoCliente: Annotated[str, Field(min_length=1, max_length=30)]
+    metodo: Literal["PAGO_MOVIL", "TRANSFERENCIA", "EFECTIVO", "DIVISAS", "RETENCION"]
+    fechaPago: date
+    montoBs: Annotated[float, Field(gt=0, le=1e12)] | None = None
+    montoUsd: Annotated[float, Field(gt=0, le=1e10)] | None = None
+    bancoCodigo: Annotated[str, Field(max_length=40)] | None = None
+    telefono: Annotated[str, Field(max_length=40)] | None = None
+    cedulaRif: Annotated[str, Field(max_length=40)] | None = None
+    cuenta: Annotated[str, Field(max_length=40)] | None = None
+    referencia: Annotated[str, Field(max_length=40)] | None = None
+    nota: Annotated[str, Field(max_length=500)] | None = None
+    aplicaciones: Annotated[list[PagoAplicacionIn], Field(max_length=200)] = []
+    comprobanteClave: Annotated[str, Field(min_length=1, max_length=250)]
+
+
+@router.get("/cobranzas/clientes")
+def cobranzas_clientes_vendedor(
+    estado: str = Query("todos", pattern="^(todos|con_saldo|insolventes|al_dia)$"),
+    usuario: dict = Depends(requiere_rol("VENDEDOR")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        rutas = rutas_del_vendedor(cur, usuario["id"])
+        clientes = _clientes_de_sus_rutas(cur, rutas) if rutas else []
+        claves = [(c["empresa"], cartera.normalizar_codigo(c["codigo"])) for c in clientes]
+        p = cartera.parametros(cur)
+        estados_map = cartera.estados_normalizados(cur, claves, p=p) if claves else {}
+        creditos: dict[tuple[str, str], tuple[int | None, Decimal | None]] = {}
+        por_revision: dict[tuple[str, str], int] = {}
+        if claves:
+            empresas_l = [c[0] for c in claves]
+            codigos_l = [c[1] for c in claves]
+            cur.execute(
+                'SELECT "empresa"::text AS "empresa", ltrim("codigo", \'0\') AS "codigo", '
+                '"diasCredito", "limiteCreditoUsd" FROM "Cliente" '
+                'WHERE ("empresa"::text, ltrim("codigo", \'0\')) IN (SELECT * FROM unnest(%s::text[], %s::text[]))',
+                (empresas_l, codigos_l),
+            )
+            for f in cur.fetchall():
+                lim = Decimal(f["limiteCreditoUsd"]) if f["limiteCreditoUsd"] is not None else None
+                creditos[(f["empresa"], cartera.normalizar_codigo(f["codigo"]))] = (f["diasCredito"], lim)
+            cur.execute(
+                'SELECT "empresa"::text AS "empresa", ltrim("codigoCliente", \'0\') AS "codigoCliente", '
+                'count(*) AS n FROM "Pago" '
+                'WHERE "estado" = \'REPORTADO\' '
+                'AND ("empresa"::text, ltrim("codigoCliente", \'0\')) IN (SELECT * FROM unnest(%s::text[], %s::text[])) '
+                'GROUP BY 1, 2',
+                (empresas_l, codigos_l),
+            )
+            por_revision = {
+                (f["empresa"], cartera.normalizar_codigo(f["codigoCliente"])): int(f["n"])
+                for f in cur.fetchall()
+            }
+
+        items = []
+        for c in clientes:
+            cod_norm = cartera.normalizar_codigo(c["codigo"])
+            clave = (c["empresa"], cod_norm)
+            est = estados_map.get(clave) or cartera.EstadoCliente(*clave)
+            res = est.resumen(p)
+            dias_credito, limite_credito = creditos.get(clave, (None, None))
+            solv = cartera.evaluar_solvencia(est, dias_credito, limite_credito, p)
+            items.append({
+                **res,
+                "vencidoUsd": float(solv["vencidoUsd"]),
+                "nombre": c["nombre"] or f"Cliente {cod_norm}",
+                "ruta": c["ruta"],
+                "solvente": bool(solv["solvente"]),
+                "fechaLimiteHeredada": solv["fechaLimiteHeredada"],
+                "diasAtraso": int(solv["diasAtraso"]),
+                "pagosEnRevision": por_revision.get(clave, 0),
+            })
+
+    resumen = {
+        "totalClientes": len(items),
+        "conSaldo": sum(1 for i in items if i["saldoUsd"] > 0),
+        "insolventes": sum(1 for i in items if not i["solvente"]),
+        "alDia": sum(1 for i in items if i["saldoUsd"] <= 0 and i["solvente"]),
+        "carteraUsd": round(sum(i["saldoUsd"] for i in items), 2),
+        "vencidoUsd": round(sum(i["vencidoUsd"] for i in items), 2),
+        "pagosEnRevision": sum(i["pagosEnRevision"] for i in items),
+    }
+
+    if estado == "con_saldo":
+        filtrados = [i for i in items if i["saldoUsd"] > 0]
+    elif estado == "insolventes":
+        filtrados = [i for i in items if not i["solvente"]]
+    elif estado == "al_dia":
+        filtrados = [i for i in items if i["saldoUsd"] <= 0 and i["solvente"]]
+    else:
+        filtrados = items
+
+    filtrados.sort(key=lambda f: (-f["vencidoUsd"], -f["saldoUsd"], f["nombre"]))
+    return {"resumen": resumen, "clientes": filtrados}
+
+
+@router.get("/cobranzas/clientes/{empresa}/{codigo}")
+def cobranzas_detalle_cliente_vendedor(
+    empresa: Empresa,
+    codigo: _CodigoClientePath,
+    usuario: dict = Depends(requiere_rol("VENDEDOR")),
+):
+    with get_connection() as conn, conn.cursor() as cur:
+        cli = _cliente_en_rutas_vendedor(cur, usuario["id"], str(empresa), codigo)
+        cod_norm = cartera.normalizar_codigo(cli["codigo"])
+        p = cartera.parametros(cur)
+        est = (
+            cartera.estados_normalizados(cur, [(str(empresa), cod_norm)], p=p).get((str(empresa), cod_norm))
+            or cartera.EstadoCliente(str(empresa), cod_norm)
+        )
+        cur.execute(
+            'SELECT "diasCredito", "limiteCreditoUsd" FROM "Cliente" '
+            'WHERE "empresa"::text = %s AND ltrim("codigo", \'0\') = %s LIMIT 1',
+            (str(empresa), cod_norm),
+        )
+        cli_cred = cur.fetchone()
+        dias_credito = cli_cred["diasCredito"] if cli_cred else None
+        limite_credito = (
+            Decimal(cli_cred["limiteCreditoUsd"])
+            if (cli_cred and cli_cred["limiteCreditoUsd"] is not None)
+            else None
+        )
+        solv = cartera.evaluar_solvencia(est, dias_credito, limite_credito, p)
+        dato = cartera.datos_clientes(cur, [(str(empresa), cod_norm)]).get((str(empresa), cod_norm))
+        lista_pagos = [
+            {
+                **g,
+                "reportadoEn": en_utc(g["reportadoEn"]),
+                "revisadoEn": en_utc(g["revisadoEn"]) if g.get("revisadoEn") else None,
+            }
+            for g in pagos.listar(
+                cur,
+                'p."empresa" = %s AND COALESCE(NULLIF(ltrim(p."codigoCliente", \'0\'), \'\'), p."codigoCliente") = %s',
+                (str(empresa), cod_norm),
+            )
+        ]
+        cur.execute(
+            'SELECT "id", "empresa"::text AS "empresa", "bancoCodigo", "tipo", "numero", "rif", "titular" '
+            'FROM "CuentaBancariaEmpresa" WHERE "empresa" = %s AND "activa" = true '
+            'ORDER BY "tipo", "creadaEn"',
+            (str(empresa),),
+        )
+        cuentas_emp = [{**f, "banco": bancos.nombre(f["bancoCodigo"])} for f in cur.fetchall()]
+        try:
+            tasa = tasa_bcv.tasa_actual(cur, hacer_commit=False)
+        except tasa_bcv.TasaNoDisponible:
+            tasa = None
+
+    return {
+        **est.resumen(p),
+        "vencidoUsd": float(solv["vencidoUsd"]),
+        "nombre": cli["nombre"] or (dato or {}).get("nombre") or f"Cliente {cod_norm}",
+        "ruta": cli["ruta"],
+        "datos": dato,
+        "solvente": solv["solvente"],
+        "fechaLimiteHeredada": solv["fechaLimiteHeredada"],
+        "diasAtraso": solv["diasAtraso"],
+        "solvencia": solv,
+        "documentos": sorted(
+            (d.como_dict(p.hoy) for d in est.documentos),
+            key=lambda d: (d["vence"], d["numero"]),
+            reverse=True,
+        ),
+        "pagos": lista_pagos,
+        "cuentasEmpresa": cuentas_emp,
+        "tasa": {"fecha": tasa["fecha"], "tasa": float(tasa["tasa"]), "fuente": tasa["fuente"]} if tasa else None,
+    }
+
+
+@router.post("/cobranzas/pagos/comprobante/subida")
+def pedir_subida_comprobante_vendedor(
+    datos: SolicitudComprobante,
+    usuario: dict = Depends(requiere_rol("VENDEDOR")),
+):
+    tipo = datos.tipo.split(";")[0].strip().lower()
+    if tipo not in TIPOS_COMPROBANTE:
+        raise HTTPException(422, "El comprobante tiene que ser una imagen (JPG, PNG, WEBP) o un PDF")
+    if datos.bytes > COMPROBANTE_MAXIMO_BYTES:
+        raise HTTPException(422, f"El comprobante pesa más de {COMPROBANTE_MAXIMO_BYTES // 1_000_000} MB")
+    prefijo = _prefijo_cobranza_vendedor(usuario["id"])
+    clave = f"{prefijo}{hoy_caracas():%Y-%m}/{uuid.uuid4().hex}.{TIPOS_COMPROBANTE[tipo]}"
+    af.validar_clave(clave)
+    subida = _almacen().subida(clave, tipo, datos.bytes, ruta_carga=RUTA_CARGA_LOCAL_VENDEDOR)
+    return {
+        "clave": clave,
+        "url": subida.url,
+        "metodo": subida.metodo,
+        "cabeceras": subida.cabeceras,
+        "conSesion": subida.con_sesion,
+    }
+
+
+@router.put("/cobranzas/pagos/comprobante/carga/{ficha}", status_code=204)
+async def carga_local_comprobante_vendedor(
+    ficha: str,
+    request: Request,
+    usuario: dict = Depends(requiere_rol("VENDEDOR")),
+):
+    almacen = _almacen()
+    if not isinstance(almacen, af.AlmacenLocal):
+        raise HTTPException(404, "No disponible")
+    try:
+        carga = almacen.leer_ficha(ficha)
+    except ValueError as e:
+        raise HTTPException(403, str(e)) from e
+    if not carga["c"].startswith(_prefijo_cobranza_vendedor(usuario["id"])):
+        raise HTTPException(403, "Ese enlace no es tuyo")
+    if (request.headers.get("content-type") or "").split(";")[0].strip().lower() != carga["t"]:
+        raise HTTPException(403, "El tipo del archivo no coincide con el enlace")
+    contenido = await request.body()
+    if len(contenido) != carga["b"]:
+        raise HTTPException(403, "El tamaño del archivo no coincide con el enlace")
+    almacen.guardar(carga["c"], contenido)
+
+
+@router.post("/cobranzas/pagos", status_code=201)
+def reportar_pago_vendedor(
+    data: PagoVendedorCreate,
+    usuario: dict = Depends(requiere_rol("VENDEDOR")),
+):
+    try:
+        datos = pagos.normalizar(data.model_dump(), desde_vendedor=True)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    with get_connection() as conn, conn.cursor() as cur:
+        cli = _cliente_en_rutas_vendedor(cur, usuario["id"], str(data.empresa), data.codigoCliente)
+        cod_norm = cli["codigo"]
+        comprobante = _comprobante_vendedor_valido(cur, usuario["id"], data.comprobanteClave)
+        try:
+            pago_id = pagos.registrar(
+                cur,
+                empresa=str(data.empresa),
+                codigo=cod_norm,
+                datos=datos,
+                aplicaciones=[a.model_dump() for a in data.aplicaciones],
+                usuario_id=usuario["id"],
+                verificar_inmediato=False,
+                comprobante=comprobante,
+            )
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from e
+        conn.commit()
+        fila = pagos.listar(cur, 'p."id" = %s', (pago_id,))[0]
+        return {
+            **fila,
+            "reportadoEn": en_utc(fila["reportadoEn"]),
+            "revisadoEn": en_utc(fila["revisadoEn"]) if fila.get("revisadoEn") else None,
+        }
+
+
+@router.get("/cobranzas/pagos/{pago_id}/comprobante")
+def ver_comprobante_vendedor(pago_id: str, usuario: dict = Depends(requiere_rol("VENDEDOR"))):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            'SELECT "empresa"::text AS "empresa", "codigoCliente", "comprobanteClave", "comprobanteTipo" '
+            'FROM "Pago" WHERE "id" = %s',
+            (pago_id,),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            raise HTTPException(404, "Comprobante no encontrado")
+        _cliente_en_rutas_vendedor(cur, usuario["id"], fila["empresa"], fila["codigoCliente"])
+        if not fila["comprobanteClave"]:
+            raise HTTPException(404, "Comprobante no encontrado")
+    return servir_comprobante(fila["comprobanteClave"], fila["comprobanteTipo"])

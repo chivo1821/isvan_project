@@ -39,6 +39,9 @@ export default async function DashboardLayout({ children }: { children: React.Re
   // está en la API, que además le filtra los datos a su vehículo asignado
   // (ver backend/app/core/permisos.py).
   const rutaActual = (await headers()).get(RUTA_ACTUAL_HEADER) ?? "";
+  if (enModulo(rutaActual, "/administrativo/credito") && usuarioActual.rol !== "ADMIN") {
+    redirect(INICIO_POR_ROL[usuarioActual.rol]);
+  }
   const modulos = MODULOS_POR_ROL[usuarioActual.rol];
   if (modulos) {
     // Repartidor, vendedor, cobranzas y supervisor: sus pantallas y nada

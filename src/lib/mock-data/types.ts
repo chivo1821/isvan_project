@@ -64,6 +64,12 @@ export type Vehiculo = {
   conductor?: string | null;
 };
 
+export type ContactoVendedorInfo = {
+  ruta: string;
+  nombreVendedor: string;
+  telefono: string;
+};
+
 // El mismo codigo puede referirse a clientes distintos segun la empresa
 // (ISVAN / TRALOG) — la llave de negocio real es (empresa, codigo), no el
 // codigo solo. `id` es la llave tecnica usada por el resto del modelo.
@@ -77,8 +83,8 @@ export type Cliente = {
   ciudad: string;
   lat?: number | null;
   lng?: number | null;
-  /** Obligatorio: lo usan los despachadores para contactar al cliente. */
-  telefono: string;
+  /** Teléfono del cliente; es null cuando consulta un REPARTIDOR. */
+  telefono: string | null;
   email?: string | null;
   /**
    * Ruta comercial (de venta/reparto) que el negocio le asigna al cliente,
@@ -86,6 +92,17 @@ export type Cliente = {
    * extracto de ventas y pesa al sugerir cómo agrupar despachos en un viaje.
    */
   rutaComercial?: string | null;
+  rifCedula?: string | null;
+  razonSocial?: string | null;
+  domicilioFiscal?: string | null;
+  contribuyenteEspecial?: boolean;
+  porcentajeRetencionIva?: number | null;
+  limiteCreditoUsd?: number | null;
+  diasCredito?: number | null;
+  rutaVenta?: string | null;
+  tipoVenta?: string | null;
+  listaPrecioCodigo?: string | null;
+  contactoVendedor?: ContactoVendedorInfo | null;
 };
 
 // Texto libre (viene del Excel o de carga manual) — ya no hay catalogo de
