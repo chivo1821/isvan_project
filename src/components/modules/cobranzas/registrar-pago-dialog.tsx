@@ -83,7 +83,6 @@ export function RegistrarPagoDialog({ empresa, codigoCliente, nombre }: { empres
   useEffect(() => {
     if (!abierto) return;
     let activo = true;
-    setCargandoCuentas(true);
     apiGet<CuentasTesoreriaResponse>(`/cobranzas/cuentas-tesoreria?empresa=${empresa}`)
       .then((res) => {
         if (!activo) return;
@@ -150,7 +149,10 @@ export function RegistrarPagoDialog({ empresa, codigoCliente, nombre }: { empres
       open={abierto}
       onOpenChange={(v) => {
         setAbierto(v);
-        if (v) reiniciar();
+        if (v) {
+          reiniciar();
+          setCargandoCuentas(true);
+        }
       }}
     >
       <DialogTrigger asChild>

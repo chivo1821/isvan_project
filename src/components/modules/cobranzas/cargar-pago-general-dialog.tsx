@@ -155,7 +155,6 @@ export function CargarPagoGeneralDialog() {
   useEffect(() => {
     if (!abierto) return;
     let activo = true;
-    setCargandoClientes(true);
     apiGet<ClienteCartera[]>("/cobranzas/clientes?estado=todos")
       .then((res) => {
         if (activo) setClientes(res);
@@ -172,14 +171,8 @@ export function CargarPagoGeneralDialog() {
   }, [abierto]);
 
   useEffect(() => {
-    if (!abierto || !clienteElegido) {
-      setDetalleCliente(null);
-      setCuentasResp(null);
-      setCuentaTesoreriaId("");
-      return;
-    }
+    if (!abierto || !clienteElegido) return;
     let activo = true;
-    setCargandoCuentas(true);
     Promise.all([
       apiGet<DetalleClienteCartera>(
         `/cobranzas/clientes/${clienteElegido.empresa}/${encodeURIComponent(clienteElegido.codigoCliente)}`
@@ -262,7 +255,14 @@ export function CargarPagoGeneralDialog() {
       open={abierto}
       onOpenChange={(v) => {
         setAbierto(v);
-        if (v) reiniciar();
+        if (v) {
+          reiniciar();
+          setCargandoClientes(true);
+        } else {
+          setDetalleCliente(null);
+          setCuentasResp(null);
+          setCuentaTesoreriaId("");
+        }
       }}
     >
       <DialogTrigger asChild>
@@ -292,7 +292,17 @@ export function CargarPagoGeneralDialog() {
                 onChange={(e) => setBusqueda(e.target.value)}
               />
             </div>
-            <Select value={clienteClave} onValueChange={setClienteClave} disabled={cargandoClientes}>
+            <Select
+              value={clienteClave}
+              onValueChange={(v) => {
+                setClienteClave(v);
+                setDetalleCliente(null);
+                setCuentasResp(null);
+                setCuentaTesoreriaId("");
+                setCargandoCuentas(Boolean(v));
+              }}
+              disabled={cargandoClientes}
+            >
               <SelectTrigger aria-label="Seleccionar cliente" className="w-full">
                 <SelectValue placeholder={cargandoClientes ? "Cargando..." : "Selecciona un cliente"} />
               </SelectTrigger>

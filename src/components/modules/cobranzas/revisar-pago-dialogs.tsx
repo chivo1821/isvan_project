@@ -71,7 +71,6 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
   useEffect(() => {
     if (!abierto) return;
     let activo = true;
-    setCargandoCuentas(true);
     apiGet<CuentasTesoreriaResponse>(`/cobranzas/cuentas-tesoreria?empresa=${pago.empresa}`)
       .then((res) => {
         if (!activo) return;
@@ -136,7 +135,10 @@ export function VerificarPagoDialog({ pago }: { pago: Pago }) {
       open={abierto}
       onOpenChange={(v) => {
         setAbierto(v);
-        if (v) setAbonos(inicial());
+        if (v) {
+          setAbonos(inicial());
+          setCargandoCuentas(true);
+        }
       }}
     >
       <DialogTrigger asChild>
