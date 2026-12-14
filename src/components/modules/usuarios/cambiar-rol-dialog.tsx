@@ -106,10 +106,7 @@ export function CambiarRolDialog({
                 <SelectContent>
                   {ROLES.map((r) => (
                     <SelectItem key={r} value={r}>
-                      <div className="flex flex-col">
-                        <span>{ROL_USUARIO_META[r].label}</span>
-                        <span className="text-xs text-muted-foreground">{ROL_DESCRIPCION[r]}</span>
-                      </div>
+                      {ROL_USUARIO_META[r].label}
                     </SelectItem>
                   ))}
                 </SelectContent>
